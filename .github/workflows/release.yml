@@ -26,7 +26,7 @@ jobs:
             archive: tar.gz
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -37,13 +37,30 @@ jobs:
         run: rustup target add ${{ matrix.target }}
 
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cargo/registry
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
 
+      # ort-sys downloads prebuilt ONNX Runtime from cdn.pyke.io at build time;
+      # caching it keeps a network drop from failing the release build.
+      - name: Cache ONNX Runtime binaries (Linux)
+        if: runner.os == 'Linux'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ort.pyke.io
+          key: ${{ runner.os }}-ort-${{ hashFiles('Cargo.lock') }}
+
+      - name: Cache ONNX Runtime binaries (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@v6
+        with:
+          # ~/AppData/Local is %LOCALAPPDATA% on the Windows runner.
+          path: ~/AppData/Local/ort.pyke.io
+          key: ${{ runner.os }}-ort-${{ hashFiles('Cargo.lock') }}
+
       - name: Cache target directory
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: target
           key: ${{ runner.os }}-target-release-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
@@ -104,7 +121,7 @@ jobs:
           rm -rf "$STAGING"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: vision-pointer-${{ matrix.target }}
           path: vision-pointer-${{ matrix.target }}.${{ matrix.archive }}
@@ -117,7 +134,7 @@ jobs:
       contents: write
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true

@@ -18,7 +18,7 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # nokhwa/v4l2 needs the V4L headers, v4l2-sys-mit runs bindgen (libclang),
       # enigo needs xkbcommon, and ureq's native-tls needs OpenSSL.
@@ -43,19 +43,36 @@ jobs:
           components: rustfmt, clippy
 
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cargo/registry
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Cache cargo index
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cargo/git
           key: ${{ runner.os }}-cargo-git-${{ hashFiles('**/Cargo.lock') }}
 
+      # ort-sys downloads prebuilt ONNX Runtime from cdn.pyke.io at build time;
+      # caching it keeps a network drop from failing the build.
+      - name: Cache ONNX Runtime binaries (Linux)
+        if: runner.os == 'Linux'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ort.pyke.io
+          key: ${{ runner.os }}-ort-${{ hashFiles('Cargo.lock') }}
+
+      - name: Cache ONNX Runtime binaries (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@v6
+        with:
+          # ~/AppData/Local is %LOCALAPPDATA% on the Windows runner.
+          path: ~/AppData/Local/ort.pyke.io
+          key: ${{ runner.os }}-ort-${{ hashFiles('Cargo.lock') }}
+
       - name: Cache target directory
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: target
           key: ${{ runner.os }}-target-lint-${{ hashFiles('**/Cargo.lock') }}
@@ -76,7 +93,7 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
@@ -97,13 +114,30 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cargo/registry
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
 
+      # ort-sys downloads prebuilt ONNX Runtime from cdn.pyke.io at build time;
+      # caching it keeps a network drop from failing the build.
+      - name: Cache ONNX Runtime binaries (Linux)
+        if: runner.os == 'Linux'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ort.pyke.io
+          key: ${{ runner.os }}-ort-${{ hashFiles('Cargo.lock') }}
+
+      - name: Cache ONNX Runtime binaries (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@v6
+        with:
+          # ~/AppData/Local is %LOCALAPPDATA% on the Windows runner.
+          path: ~/AppData/Local/ort.pyke.io
+          key: ${{ runner.os }}-ort-${{ hashFiles('Cargo.lock') }}
+
       - name: Cache target directory
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: target
           key: ${{ runner.os }}-target-test-${{ hashFiles('**/Cargo.lock') }}
