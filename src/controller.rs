@@ -1,17 +1,19 @@
-//! Phase 3: turn a tracked fingertip into OS cursor movement and pinch clicks.
+//! Phase 3: turn a tracked fingertip into OS cursor movement, pinch clicks/drags, and scrolling.
 //!
 //! The camera sees a 320x240 slice of the world; the display it drives is something else entirely.
 //! Between those two spaces sit three jobs: remap the frame position onto the screen, smooth the
-//! jitter out ([`crate::filter`]), and decide when a thumb-and-finger pinch means a click.
+//! jitter out ([`crate::filter`]), and decide what the hand is asking for - point, pinch, or
+//! two-finger scroll.
 //!
 //! Movement uses absolute coordinates (`Coordinate::Abs`), so the cursor sits where the hand
 //! points rather than accumulating drift, and on Windows it is delivered through
 //! `MOUSEEVENTF_ABSOLUTE`, which bypasses the "enhance pointer precision" acceleration curve that
 //! would otherwise make the mapping depend on how fast the hand moves.
 
-use crate::filter::{DEFAULT_D_CUTOFF, OneEuroFilter2D};
+use crate::filter::{DEFAULT_BETA, DEFAULT_D_CUTOFF, DEFAULT_MIN_CUTOFF, OneEuroFilter2D};
+use crate::hands::Posture;
 use anyhow::{Context, Result, anyhow, bail};
-use enigo::{Button, Coordinate, Direction, Enigo, Mouse, Settings};
+use enigo::{Axis, Button, Coordinate, Direction, Enigo, Mouse, Settings};
 use std::time::{Duration, Instant};
 
 /// Fraction of the frame, measured from each edge, that maps outside the screen.
@@ -22,12 +24,207 @@ use std::time::{Duration, Instant};
 /// fingertip against the edge of the camera view where the crop goes unreliable.
 pub const ACTIVE_MARGIN: f32 = 0.15;
 /// Thumb-tip to index-tip distance (in frame fractions, see [`crate::hands::Hand::pinch_distance`])
-/// below which the pinch counts as a click. Touching tips measure ~0; 0.04 is roughly 13 px apart
-/// on a 320-wide frame.
+/// below which the pinch counts as a gesture. Touching tips measure ~0; 0.045 is roughly 14 px
+/// apart on a 320-wide frame.
 pub const PINCH_CLICK_DISTANCE: f32 = 0.045;
-/// Shortest spacing between injected clicks, so one sustained pinch is one click and a shaky hold
-/// cannot rattle off double-clicks.
+/// Shortest spacing between injected clicks, so a shaky hold cannot rattle off double-clicks.
 pub const CLICK_COOLDOWN: Duration = Duration::from_millis(300);
+/// A pinch held this long becomes a drag instead of a click.
+pub const DRAG_HOLD: Duration = Duration::from_millis(220);
+/// Smoothed two-finger travel (frame pixels) per scroll wheel tick.
+pub const SCROLL_SENSITIVITY: f64 = 15.0;
+/// Consecutive frames a posture must persist before it changes the gesture mode. This is what
+/// keeps a one-frame landmark flicker from toggling scrolling or dropping a drag.
+const MODE_DEBOUNCE_FRAMES: u8 = 2;
+
+/// The stable posture the hand is holding, after debouncing.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Gesture {
+    Idle,
+    Pointing,
+    Scrolling,
+}
+
+/// What the controller decided for one frame.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct GestureOutcome {
+    pub gesture: Gesture,
+    /// A pinch passed the hold threshold and the left button is held down.
+    pub dragging: bool,
+    /// A short pinch ended: emit a normal left click.
+    pub clicked: bool,
+    /// This frame must press the left button.
+    pub pressed: bool,
+    /// This frame must release the left button.
+    pub released: bool,
+    /// Vertical wheel ticks; positive scrolls up.
+    pub scroll_ticks: i32,
+    /// Whether the cursor should follow the fingertip this frame.
+    pub move_cursor: bool,
+}
+
+/// The posture/pinch state machine, kept free of OS input so it can be tested at frame rate.
+struct GestureTracker {
+    stable: Gesture,
+    pending: Gesture,
+    pending_frames: u8,
+    pinching: bool,
+    pinch_started: Option<Instant>,
+    dragging: bool,
+    last_click: Option<Instant>,
+    pinch_threshold: f32,
+    drag_hold: Duration,
+    click_cooldown: Duration,
+    scroll_sensitivity: f64,
+    /// Dedicated filter for the two-finger midpoint, separate from the cursor filter.
+    scroll_filter: OneEuroFilter2D,
+    scroll_anchor: Option<f32>,
+    /// Fractional wheel ticks carried between frames.
+    scroll_accum: f64,
+}
+
+impl GestureTracker {
+    fn new() -> Self {
+        GestureTracker {
+            stable: Gesture::Idle,
+            pending: Gesture::Idle,
+            pending_frames: 0,
+            pinching: false,
+            pinch_started: None,
+            dragging: false,
+            last_click: None,
+            pinch_threshold: PINCH_CLICK_DISTANCE,
+            drag_hold: DRAG_HOLD,
+            click_cooldown: CLICK_COOLDOWN,
+            scroll_sensitivity: SCROLL_SENSITIVITY,
+            scroll_filter: OneEuroFilter2D::with_parameters(
+                DEFAULT_MIN_CUTOFF,
+                DEFAULT_BETA,
+                DEFAULT_D_CUTOFF,
+            ),
+            scroll_anchor: None,
+            scroll_accum: 0.0,
+        }
+    }
+
+    fn update(
+        &mut self,
+        pinch: f32,
+        posture: Posture,
+        scroll_mid: (f32, f32),
+        now: Instant,
+    ) -> GestureOutcome {
+        let mut outcome = GestureOutcome {
+            gesture: self.stable,
+            dragging: false,
+            clicked: false,
+            pressed: false,
+            released: false,
+            scroll_ticks: 0,
+            move_cursor: false,
+        };
+
+        // A posture must be seen on two consecutive frames before it becomes the stable mode.
+        let raw = if posture.scrolling() {
+            Gesture::Scrolling
+        } else if posture.pointing() {
+            Gesture::Pointing
+        } else {
+            Gesture::Idle
+        };
+        if raw == self.stable {
+            self.pending = raw;
+            self.pending_frames = 0;
+        } else {
+            if raw == self.pending {
+                self.pending_frames = self.pending_frames.saturating_add(1);
+            } else {
+                self.pending = raw;
+                self.pending_frames = 1;
+            }
+            if self.pending_frames >= MODE_DEBOUNCE_FRAMES {
+                self.stable = raw;
+                self.pending_frames = 0;
+            }
+        }
+        outcome.gesture = self.stable;
+
+        let pinched = pinch < self.pinch_threshold;
+        if pinched {
+            if !self.pinching {
+                self.pinching = true;
+                self.pinch_started = Some(now);
+                self.dragging = false;
+                self.scroll_anchor = None;
+                self.scroll_accum = 0.0;
+            }
+            let held = self.pinch_started.map_or(Duration::ZERO, |started| {
+                now.saturating_duration_since(started)
+            });
+            if !self.dragging && held >= self.drag_hold {
+                self.dragging = true;
+                outcome.pressed = true;
+            }
+        } else if self.pinching {
+            self.pinching = false;
+            let held = self.pinch_started.take().map_or(Duration::ZERO, |started| {
+                now.saturating_duration_since(started)
+            });
+            if self.dragging {
+                self.dragging = false;
+                outcome.released = true;
+            } else if held >= self.drag_hold {
+                // No frame landed between the hold threshold and the release; still honour the
+                // drag so a slow frame rate cannot turn a held pinch into a click.
+                outcome.pressed = true;
+                outcome.released = true;
+            } else if self.last_click.is_none_or(|previous| {
+                now.saturating_duration_since(previous) >= self.click_cooldown
+            }) {
+                self.last_click = Some(now);
+                outcome.clicked = true;
+            }
+            self.scroll_anchor = None;
+            self.scroll_accum = 0.0;
+        }
+
+        if !pinched && !self.dragging && self.stable == Gesture::Scrolling {
+            // x is pinned to zero: the filter raises its cutoff with combined 2D speed, so a purely
+            // horizontal sweep would otherwise catch y up and emit a false vertical tick.
+            let (_, filtered_y) = self.scroll_filter.filter(0.0, scroll_mid.1, now);
+            if let Some(anchor) = self.scroll_anchor {
+                let ticks = f64::from(anchor - filtered_y) / self.scroll_sensitivity.max(0.001);
+                self.scroll_accum += ticks;
+                let whole = self.scroll_accum.trunc();
+                if whole != 0.0 {
+                    self.scroll_accum -= whole;
+                    outcome.scroll_ticks = whole as i32;
+                }
+            }
+            self.scroll_anchor = Some(filtered_y);
+        } else {
+            self.scroll_anchor = None;
+            self.scroll_accum = 0.0;
+            self.scroll_filter.reset();
+        }
+
+        outcome.dragging = self.dragging;
+        outcome.move_cursor = self.dragging || (self.stable == Gesture::Pointing && !self.pinching);
+        outcome
+    }
+
+    fn reset(&mut self) {
+        self.stable = Gesture::Idle;
+        self.pending = Gesture::Idle;
+        self.pending_frames = 0;
+        self.pinching = false;
+        self.pinch_started = None;
+        self.dragging = false;
+        self.scroll_anchor = None;
+        self.scroll_accum = 0.0;
+        self.scroll_filter.reset();
+    }
+}
 
 /// Drives the real cursor.
 pub struct MouseController {
@@ -36,19 +233,15 @@ pub struct MouseController {
     /// Main display size in pixels, asked of the OS at construction.
     display: (i32, i32),
     margin: f32,
-    pinch_distance: f32,
-    click_cooldown: Duration,
     /// The webcam feed is not mirrored, so a hand moving right appears to move right in the frame
     /// while the person is moving it left. Mirroring the horizontal axis makes the cursor follow
     /// the hand the way a touch screen does.
     mirror_x: bool,
     /// Report where the cursor *would* go without touching the real one.
     dry_run: bool,
-    last_click: Option<Instant>,
-    /// Whether the previous frame was already inside the pinch threshold.
-    pinching: bool,
     /// Last coordinate mapped, for the status line and for `dry_run`.
     last_position: Option<(i32, i32)>,
+    gestures: GestureTracker,
 }
 
 /// Frame pixels -> display pixels: mirror, apply the active-margin inset, then scale.
@@ -99,19 +292,18 @@ impl MouseController {
             filter: OneEuroFilter2D::new(),
             display,
             margin: ACTIVE_MARGIN,
-            pinch_distance: PINCH_CLICK_DISTANCE,
-            click_cooldown: CLICK_COOLDOWN,
             mirror_x: true,
             dry_run: false,
-            last_click: None,
-            pinching: false,
             last_position: None,
+            gestures: GestureTracker::new(),
         })
     }
 
-    /// Replaces the smoothing parameters. Negative values are floored by the filter itself.
+    /// Replaces the smoothing parameters for both the cursor and the scroll midpoint.
     pub fn with_filter(mut self, min_cutoff: f64, beta: f64) -> Self {
         self.filter =
+            OneEuroFilter2D::with_parameters(min_cutoff as f32, beta as f32, DEFAULT_D_CUTOFF);
+        self.gestures.scroll_filter =
             OneEuroFilter2D::with_parameters(min_cutoff as f32, beta as f32, DEFAULT_D_CUTOFF);
         self
     }
@@ -123,12 +315,22 @@ impl MouseController {
     }
 
     pub fn with_pinch_distance(mut self, threshold: f32) -> Self {
-        self.pinch_distance = threshold.max(0.0);
+        self.gestures.pinch_threshold = threshold.max(0.0);
         self
     }
 
     pub fn with_click_cooldown(mut self, cooldown: Duration) -> Self {
-        self.click_cooldown = cooldown;
+        self.gestures.click_cooldown = cooldown;
+        self
+    }
+
+    pub fn with_drag_hold(mut self, hold: Duration) -> Self {
+        self.gestures.drag_hold = hold;
+        self
+    }
+
+    pub fn with_scroll_sensitivity(mut self, sensitivity: f64) -> Self {
+        self.gestures.scroll_sensitivity = sensitivity.max(0.001);
         self
     }
 
@@ -150,10 +352,12 @@ impl MouseController {
     /// rather than what was asked for.
     pub fn tuning(&self) -> String {
         format!(
-            "1-Euro min_cutoff {:.2} Hz | inset {:.0}% each edge | pinch < {:.3}",
+            "1-Euro min_cutoff {:.2} Hz | inset {:.0}% each edge | pinch < {:.3} | drag hold {} ms | scroll {:.1} px/tick",
             self.filter.min_cutoff(),
             self.margin * 100.0,
-            self.pinch_distance
+            self.gestures.pinch_threshold,
+            self.gestures.drag_hold.as_millis(),
+            self.gestures.scroll_sensitivity,
         )
     }
 
@@ -198,40 +402,55 @@ impl MouseController {
         Ok(())
     }
 
-    /// Clicks when a pinch starts.
+    /// Advances the gesture state machine by one frame and injects its input actions.
     ///
-    /// A click fires on the frame where the distance first drops under the threshold, and not again
-    /// until the fingertips separate past it and the configured cooldown has passed. Edge-triggering
-    /// is what keeps a sustained pinch - which is how people naturally hold a click - from becoming
-    /// a machine gun of clicks every 300 ms.
-    pub fn process_click(&mut self, pinch_dist: f32) -> bool {
-        let pinched = pinch_dist < self.pinch_distance;
-        let started = pinched && !self.pinching;
-        self.pinching = pinched;
-        if !started {
-            return false;
-        }
-        if let Some(previous) = self.last_click
-            && previous.elapsed() < self.click_cooldown
-        {
-            return false;
-        }
-        self.last_click = Some(Instant::now());
+    /// A short pinch clicks on release; a pinch held past the drag threshold presses the left
+    /// button and keeps holding it while the cursor follows the hand. Two fingers scroll the wheel
+    /// without moving the cursor at all.
+    pub fn update_gesture(
+        &mut self,
+        pinch: f32,
+        posture: Posture,
+        scroll_mid: (f32, f32),
+        now: Instant,
+    ) -> GestureOutcome {
+        let outcome = self.gestures.update(pinch, posture, scroll_mid, now);
         if self.dry_run {
-            return true;
+            return outcome;
         }
-        if let Err(why) = self.enigo.button(Button::Left, Direction::Click) {
-            eprintln!("Warning: left click failed ({why})");
-            return false;
+        if outcome.pressed {
+            self.button(Direction::Press);
         }
-        true
+        if outcome.released {
+            self.button(Direction::Release);
+        }
+        if outcome.clicked {
+            self.button(Direction::Click);
+        }
+        if outcome.scroll_ticks != 0
+            && let Err(why) = self.enigo.scroll(outcome.scroll_ticks, Axis::Vertical)
+        {
+            eprintln!("Warning: scroll failed ({why})");
+        }
+        outcome
+    }
+
+    fn button(&mut self, direction: Direction) {
+        if let Err(why) = self.enigo.button(Button::Left, direction) {
+            eprintln!("Warning: left button {direction:?} failed ({why})");
+        }
     }
 
     /// Forgets everything, for the frame after tracking drops out: the next sample is a new hand,
     /// not the old one that moved there, and a pinch held across the dropout is a new gesture.
+    /// A drag is released so the button cannot stay stuck down.
     pub fn reset(&mut self) {
         self.filter.reset();
-        self.pinching = false;
+        let was_dragging = self.gestures.dragging;
+        self.gestures.reset();
+        if was_dragging && !self.dry_run {
+            self.button(Direction::Release);
+        }
         self.last_position = None;
     }
 }
@@ -242,10 +461,37 @@ mod tests {
 
     const FRAME: (u32, u32) = (320, 240);
     const DISPLAY: (i32, i32) = (1920, 1080);
+    const MID: (f32, f32) = (160.0, 120.0);
 
     /// Mirroring off, so the expectations below read as pure mapping arithmetic.
     fn mapped(x: f32, y: f32) -> (f32, f32) {
         map_point(x, y, FRAME, DISPLAY, ACTIVE_MARGIN, false)
+    }
+
+    fn pointing() -> Posture {
+        Posture {
+            index_extended: true,
+            middle_extended: false,
+            middle_folded: true,
+            ring_folded: true,
+            pinky_folded: true,
+        }
+    }
+
+    fn scrolling() -> Posture {
+        Posture {
+            index_extended: true,
+            middle_extended: true,
+            middle_folded: false,
+            ring_folded: true,
+            pinky_folded: true,
+        }
+    }
+
+    /// Stamps for frames `n` milliseconds after an arbitrary origin.
+    fn clock() -> impl FnMut(u64) -> Instant {
+        let origin = Instant::now();
+        move |ms| origin + Duration::from_millis(ms)
     }
 
     #[test]
@@ -314,5 +560,138 @@ mod tests {
             (1919, 1079),
             "no inset: {x}, {y}"
         );
+    }
+
+    #[test]
+    fn a_short_pinch_clicks_once_on_release() {
+        let mut tracker = GestureTracker::new();
+        let mut at = clock();
+        tracker.update(0.2, pointing(), MID, at(0));
+        tracker.update(0.2, pointing(), MID, at(33));
+
+        let down = tracker.update(0.01, pointing(), MID, at(60));
+        assert!(!down.clicked && !down.pressed && !down.dragging);
+
+        let up = tracker.update(0.2, pointing(), MID, at(140));
+        assert!(up.clicked, "release before the hold threshold is a click");
+        assert!(!up.pressed && !up.released);
+
+        let after = tracker.update(0.2, pointing(), MID, at(160));
+        assert!(!after.clicked, "the release edge fires exactly once");
+    }
+
+    #[test]
+    fn a_sustained_pinch_presses_drags_and_releases() {
+        let mut tracker = GestureTracker::new();
+        let mut at = clock();
+        tracker.update(0.2, pointing(), MID, at(0));
+        tracker.update(0.2, pointing(), MID, at(33));
+
+        let down = tracker.update(0.01, pointing(), MID, at(50));
+        assert!(!down.pressed, "a fresh pinch is not a drag yet");
+        assert!(
+            !down.move_cursor,
+            "the cursor holds while the pinch is pending"
+        );
+
+        let press = tracker.update(0.01, pointing(), MID, at(270));
+        assert!(press.pressed, "held 220 ms: press the left button");
+        assert!(press.dragging && press.move_cursor);
+
+        let moving = tracker.update(0.01, pointing(), MID, at(300));
+        assert!(
+            moving.move_cursor && !moving.pressed,
+            "drag keeps moving, presses once"
+        );
+
+        let up = tracker.update(0.2, pointing(), MID, at(350));
+        assert!(up.released, "release ends the drag");
+        assert!(!up.clicked, "a drag must not also click");
+        assert!(!up.dragging);
+    }
+
+    #[test]
+    fn two_fingers_scroll_vertically_without_moving_the_cursor() {
+        let mut tracker = GestureTracker::new();
+        let mut at = clock();
+        tracker.update(0.2, scrolling(), (160.0, 100.0), at(0));
+        let settled = tracker.update(0.2, scrolling(), (160.0, 100.0), at(33));
+        assert_eq!(settled.gesture, Gesture::Scrolling);
+        assert!(!settled.move_cursor, "scrolling locks the cursor");
+
+        let mut ticks = 0;
+        let mut y = 100.0;
+        for ms in [66, 100, 133, 166, 200, 233] {
+            y -= 15.0;
+            let out = tracker.update(0.2, scrolling(), (160.0, y), at(ms));
+            assert_eq!(out.gesture, Gesture::Scrolling);
+            assert!(
+                !out.move_cursor,
+                "vertical scroll must not drift the cursor"
+            );
+            ticks += out.scroll_ticks;
+        }
+        assert!(ticks > 0, "moving the hand up scrolls up, ticks = {ticks}");
+
+        // Let the smoothing catch up with the final height first: its tail is still a real upward
+        // move. Then horizontal travel alone must not emit vertical ticks.
+        let mut ms = 233;
+        for _ in 0..20 {
+            ms += 33;
+            if tracker
+                .update(0.2, scrolling(), (160.0, y), at(ms))
+                .scroll_ticks
+                == 0
+            {
+                break;
+            }
+        }
+        let mut x = 160.0;
+        for _ in 0..2 {
+            ms += 33;
+            x += 20.0;
+            let out = tracker.update(0.2, scrolling(), (x, y), at(ms));
+            assert_eq!(out.scroll_ticks, 0);
+            assert!(!out.move_cursor);
+        }
+    }
+
+    #[test]
+    fn one_frame_posture_flickers_do_not_change_the_mode() {
+        let mut tracker = GestureTracker::new();
+        let mut at = clock();
+        tracker.update(0.2, pointing(), MID, at(0));
+        let pointing_frame = tracker.update(0.2, pointing(), MID, at(33));
+        assert_eq!(pointing_frame.gesture, Gesture::Pointing);
+
+        let flicker = tracker.update(0.2, scrolling(), (160.0, 100.0), at(66));
+        assert_eq!(
+            flicker.gesture,
+            Gesture::Pointing,
+            "a single scrolling frame is ignored"
+        );
+        assert_eq!(flicker.scroll_ticks, 0);
+
+        let back = tracker.update(0.2, pointing(), MID, at(100));
+        assert_eq!(back.gesture, Gesture::Pointing);
+
+        // Two consecutive scrolling frames are a real gesture.
+        tracker.update(0.2, scrolling(), (160.0, 100.0), at(133));
+        let committed = tracker.update(0.2, scrolling(), (160.0, 100.0), at(166));
+        assert_eq!(committed.gesture, Gesture::Scrolling);
+    }
+
+    #[test]
+    fn a_long_pinch_without_an_intermediate_frame_still_drags() {
+        let mut tracker = GestureTracker::new();
+        let mut at = clock();
+        tracker.update(0.2, pointing(), MID, at(0));
+        tracker.update(0.2, pointing(), MID, at(33));
+        tracker.update(0.01, pointing(), MID, at(50));
+
+        // Release arrives after the hold threshold without a frame in between.
+        let up = tracker.update(0.2, pointing(), MID, at(400));
+        assert!(up.pressed && up.released);
+        assert!(!up.clicked);
     }
 }

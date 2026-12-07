@@ -815,6 +815,17 @@ impl Hand {
         self.landmarks[INDEX_FINGER_TIP]
     }
 
+    /// Midpoint of the index and middle fingertips, in frame pixels. Two-finger scrolling tracks
+    /// this point's vertical travel so the cursor itself can stay put.
+    pub fn scroll_midpoint(&self) -> (f32, f32) {
+        let index = self.landmarks[INDEX_FINGER_TIP];
+        let middle = self.landmarks[MIDDLE_FINGER_TIP];
+        (
+            ((index.x + middle.x) * 0.5) as f32,
+            ((index.y + middle.y) * 0.5) as f32,
+        )
+    }
+
     /// Index-finger tip depth from the landmark model's metric space, in its own unit.
     pub fn tip_depth(&self) -> f64 {
         self.world_landmarks[INDEX_FINGER_TIP].z
@@ -859,6 +870,11 @@ impl Hand {
                 INDEX_FINGER_PIPE,
                 INDEX_FINGER_TIP,
             ),
+            middle_extended: self.finger_extended(
+                MIDDLE_FINGER_BASE,
+                MIDDLE_FINGER_PIPE,
+                MIDDLE_FINGER_TIP,
+            ),
             middle_folded: self.finger_folded(
                 MIDDLE_FINGER_BASE,
                 MIDDLE_FINGER_PIPE,
@@ -879,6 +895,7 @@ impl Hand {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Posture {
     pub index_extended: bool,
+    pub middle_extended: bool,
     pub middle_folded: bool,
     pub ring_folded: bool,
     pub pinky_folded: bool,
@@ -890,9 +907,16 @@ impl Posture {
         self.index_extended && self.middle_folded && self.ring_folded && self.pinky_folded
     }
 
+    /// Two-finger scroll: index and middle straight together, ring and pinky curled.
+    pub fn scrolling(&self) -> bool {
+        self.index_extended && self.middle_extended && self.ring_folded && self.pinky_folded
+    }
+
     /// Short human-readable form for the status line.
     pub fn label(&self) -> &'static str {
-        if self.pointing() {
+        if self.scrolling() {
+            "Scrolling"
+        } else if self.pointing() {
             "Pointing"
         } else if self.index_extended {
             "Index out"
@@ -1104,6 +1128,24 @@ mod tests {
             !synthetic_hand(true, false, false, true)
                 .posture()
                 .pointing()
+        );
+    }
+
+    #[test]
+    fn a_two_finger_posture_needs_the_index_and_middle_out() {
+        let scroll = synthetic_hand(true, true, false, false).posture();
+        assert!(scroll.scrolling(), "index + middle out scrolls: {scroll:?}");
+        assert!(!scroll.pointing());
+        assert!(
+            !synthetic_hand(true, false, false, false)
+                .posture()
+                .scrolling()
+        );
+        assert!(
+            !synthetic_hand(true, true, true, false)
+                .posture()
+                .scrolling(),
+            "a raised ring finger cancels scrolling"
         );
     }
 

@@ -10,7 +10,7 @@ mod roi;
 use anyhow::Result;
 use camera::CameraCapture;
 use clap::{Parser, Subcommand};
-use controller::MouseController;
+use controller::{Gesture, MouseController};
 use hands::{Hand, HandPipeline, Posture, Timings};
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -337,6 +337,8 @@ fn run(flags: &Flags) -> Result<()> {
         .with_margin(flags.config.active_margin)
         .with_pinch_distance(flags.config.pinch_threshold)
         .with_click_cooldown(Duration::from_millis(flags.config.pinch_cooldown_ms))
+        .with_drag_hold(Duration::from_millis(flags.config.drag_hold_ms))
+        .with_scroll_sensitivity(flags.config.scroll_sensitivity)
         .with_mirror(flags.config.invert_x)
         .with_dry_run(flags.dry_run);
     let mut camera = open_camera(&flags.config, "Gesture Daemon - Phase 3: Pointer Control")?;
@@ -396,7 +398,9 @@ fn run(flags: &Flags) -> Result<()> {
                     hand: None,
                     posture: Posture::default(),
                     pinch: 0.0,
-                    pointing: false,
+                    gesture: Gesture::Idle,
+                    dragging: false,
+                    scroll_ticks: 0,
                     position: None,
                     clicked: false,
                     timings: pipeline.timings(),
@@ -416,35 +420,43 @@ fn run(flags: &Flags) -> Result<()> {
                 last_hand_seen = Instant::now();
                 let pinch = hand.pinch_distance(width, height);
                 // A pinch curls the index finger, so it is scored on every tracked frame rather
-                // than only while pointing.
-                let clicked = pointer.process_click(pinch);
-                clicks += u32::from(clicked);
+                // than only while pointing. The same frame also decides whether this pinch is a
+                // click, a drag, or whether two fingers are scrolling instead.
                 let posture = hand.posture();
-                let pointing = posture.pointing();
-                if pointing {
+                let outcome =
+                    pointer.update_gesture(pinch, posture, hand.scroll_midpoint(), Instant::now());
+                clicks += u32::from(outcome.clicked);
+                if outcome.move_cursor {
                     let tip = hand.tip();
                     pointer.map_and_move(tip.x as f32, tip.y as f32, width, height)?;
                 }
                 // Otherwise the cursor stays where it is; the filter keeps its history so the
                 // pointer glides back to the fingertip when pointing resumes.
-                pointing_frames += u32::from(pointing);
+                pointing_frames += u32::from(outcome.gesture == Gesture::Pointing);
                 PointerReport {
                     frame: captured,
                     hand: Some(hand),
                     posture,
                     pinch,
-                    pointing,
+                    gesture: outcome.gesture,
+                    dragging: outcome.dragging,
+                    scroll_ticks: outcome.scroll_ticks,
                     position: pointer.last_position(),
-                    clicked,
+                    clicked: outcome.clicked,
                     timings: pipeline.timings(),
                     elapsed,
                     fps,
                 }
             }
         };
-        // Print every frame that moves or clicks, plus a heartbeat so a still camera does not look
-        // frozen.
-        if report.pointing || report.clicked || captured.is_multiple_of(FPS_WINDOW) {
+        // Print every frame that moves, scrolls or clicks, plus a heartbeat so a still camera does
+        // not look frozen.
+        if report.gesture == Gesture::Pointing
+            || report.dragging
+            || report.scroll_ticks != 0
+            || report.clicked
+            || captured.is_multiple_of(FPS_WINDOW)
+        {
             pointer_readout(&report);
         }
         if captured.is_multiple_of(FPS_WINDOW) {
@@ -476,8 +488,12 @@ struct PointerReport {
     hand: Option<Hand>,
     posture: Posture,
     pinch: f32,
-    /// Whether the pointing posture engaged this frame, and so whether the cursor was sent anywhere.
-    pointing: bool,
+    /// Debounced posture the controller acted on.
+    gesture: Gesture,
+    /// A sustained pinch is holding the left button down.
+    dragging: bool,
+    /// Wheel ticks emitted this frame (negative scrolls down).
+    scroll_ticks: i32,
     /// Screen coordinate the cursor was last sent to; still reported while pointing is off, because
     /// that is where the cursor is holding.
     position: Option<(i32, i32)>,
@@ -487,11 +503,46 @@ struct PointerReport {
     fps: f64,
 }
 
-/// Prints `[Pointing: Active | Smoothed X, Y | Pinch Dist | Click]`.
+/// Prints `[Pointing: Active | Smoothed X, Y | Pinch Dist | Click]` or the drag/scroll equivalent.
 fn pointer_readout(report: &PointerReport) {
     let mut line = format!("Frame {:>5} | ", report.frame);
-    match (report.hand, report.pointing) {
-        (Some(hand), true) => {
+    match (report.hand, report.dragging, report.gesture) {
+        (None, _, _) => {
+            let _ = write!(
+                line,
+                "Pointing: Lost | no hand tracked | {:.1} FPS",
+                report.fps
+            );
+        }
+        (Some(hand), true, _) => {
+            let (x, y) = report.position.unwrap_or((0, 0));
+            let _ = write!(
+                line,
+                "Dragging: Active | Smoothed ({x}, {y}) | Pinch {:.3}",
+                report.pinch
+            );
+            if report.clicked {
+                line.push_str(" | Click");
+            }
+            let _ = write!(
+                line,
+                " | {:?} conf {:.2} | {:.1} ms ({:.1} palm + {:.1} hand) | {:.1} FPS",
+                hand.handedness,
+                hand.score,
+                report.elapsed,
+                report.timings.palm_ms,
+                report.timings.hand_ms,
+                report.fps
+            );
+        }
+        (Some(_hand), false, Gesture::Scrolling) => {
+            let _ = write!(line, "Scrolling: {} tick(s)", report.scroll_ticks);
+            if let Some((x, y)) = report.position {
+                let _ = write!(line, " | cursor locked at ({x}, {y})");
+            }
+            let _ = write!(line, " | {:.1} FPS", report.fps);
+        }
+        (Some(hand), false, Gesture::Pointing) => {
             let (x, y) = report.position.unwrap_or((0, 0));
             let _ = write!(
                 line,
@@ -513,7 +564,7 @@ fn pointer_readout(report: &PointerReport) {
             );
         }
         // Tracked but not aimed: the posture explains why the cursor is holding still.
-        (Some(hand), false) => {
+        (Some(hand), false, Gesture::Idle) => {
             let _ = write!(
                 line,
                 "Pointing: {} | Pinch {:.3} | conf {:.2}",
@@ -525,13 +576,6 @@ fn pointer_readout(report: &PointerReport) {
                 let _ = write!(line, " | cursor holding at ({x}, {y})");
             }
             let _ = write!(line, " | {:.1} FPS", report.fps);
-        }
-        (None, _) => {
-            let _ = write!(
-                line,
-                "Pointing: Lost | no hand tracked | {:.1} FPS",
-                report.fps
-            );
         }
     }
     println!("{}", line.trim_end());

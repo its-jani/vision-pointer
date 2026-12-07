@@ -22,6 +22,10 @@ pub struct Config {
     pub pinch_threshold: f32,
     /// Shortest spacing between injected clicks, in milliseconds.
     pub pinch_cooldown_ms: u64,
+    /// A pinch held at least this long becomes a drag, in milliseconds.
+    pub drag_hold_ms: u64,
+    /// Smoothed two-finger travel (frame pixels) per scroll wheel tick.
+    pub scroll_sensitivity: f64,
     /// 1-Euro position cutoff at zero velocity, in Hz.
     pub min_cutoff: f64,
     /// 1-Euro response to hand speed, in cutoff Hz per pixel/second.
@@ -39,6 +43,8 @@ impl Default for Config {
             active_margin: 0.15,
             pinch_threshold: 0.045,
             pinch_cooldown_ms: 300,
+            drag_hold_ms: 220,
+            scroll_sensitivity: 15.0,
             min_cutoff: 1.0,
             beta: 0.007,
             idle_timeout_secs: 3,
@@ -52,6 +58,7 @@ impl Config {
     pub fn sanitize(&mut self) {
         self.active_margin = self.active_margin.clamp(0.0, 0.45);
         self.pinch_threshold = self.pinch_threshold.clamp(0.0, 1.0);
+        self.scroll_sensitivity = self.scroll_sensitivity.max(0.001);
         self.min_cutoff = self.min_cutoff.max(0.0);
         self.beta = self.beta.max(0.0);
     }
@@ -128,6 +135,12 @@ pinch_threshold = {pinch_threshold:.3}
 # Minimum spacing between clicks, in milliseconds.
 pinch_cooldown_ms = {pinch_cooldown_ms}
 
+# A pinch held at least this long becomes a drag, in milliseconds.
+drag_hold_ms = {drag_hold_ms}
+
+# Smoothed two-finger travel (frame pixels) per scroll wheel tick.
+scroll_sensitivity = {scroll_sensitivity:.1}
+
 # 1-Euro filter cutoff at rest, in Hz. Higher tracks faster; lower smooths more.
 min_cutoff = {min_cutoff:.3}
 
@@ -144,6 +157,8 @@ invert_x = {invert_x}
         active_margin = defaults.active_margin,
         pinch_threshold = defaults.pinch_threshold,
         pinch_cooldown_ms = defaults.pinch_cooldown_ms,
+        drag_hold_ms = defaults.drag_hold_ms,
+        scroll_sensitivity = defaults.scroll_sensitivity,
         min_cutoff = defaults.min_cutoff,
         beta = defaults.beta,
         idle_timeout_secs = defaults.idle_timeout_secs,
@@ -166,6 +181,8 @@ mod tests {
         assert!(close(config.active_margin, 0.15));
         assert!(close(config.pinch_threshold, 0.045));
         assert_eq!(config.pinch_cooldown_ms, 300);
+        assert_eq!(config.drag_hold_ms, 220);
+        assert_eq!(config.scroll_sensitivity, 15.0);
         assert_eq!(config.min_cutoff, 1.0);
         assert_eq!(config.beta, 0.007);
         assert_eq!(config.idle_timeout_secs, 3);
@@ -194,6 +211,11 @@ mod tests {
         assert_eq!(parsed.camera_index, 2);
         assert!(close(parsed.active_margin, 0.3));
         assert_eq!(parsed.pinch_threshold, Config::default().pinch_threshold);
+        assert_eq!(parsed.drag_hold_ms, Config::default().drag_hold_ms);
+        assert_eq!(
+            parsed.scroll_sensitivity,
+            Config::default().scroll_sensitivity
+        );
         assert_eq!(parsed.invert_x, Config::default().invert_x);
     }
 
@@ -202,6 +224,7 @@ mod tests {
         let mut config = Config {
             active_margin: 2.0,
             pinch_threshold: -1.0,
+            scroll_sensitivity: 0.0,
             min_cutoff: -5.0,
             beta: -1.0,
             ..Config::default()
@@ -209,6 +232,7 @@ mod tests {
         config.sanitize();
         assert!(close(config.active_margin, 0.45));
         assert!(close(config.pinch_threshold, 0.0));
+        assert_eq!(config.scroll_sensitivity, 0.001);
         assert_eq!(config.min_cutoff, 0.0);
         assert_eq!(config.beta, 0.0);
     }
