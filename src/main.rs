@@ -1,4 +1,5 @@
 mod camera;
+mod config;
 mod controller;
 mod filter;
 mod hands;
@@ -6,11 +7,13 @@ mod model;
 mod palm_anchors;
 mod roi;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use camera::CameraCapture;
+use clap::{Parser, Subcommand};
 use controller::MouseController;
 use hands::{Hand, HandPipeline, Posture, Timings};
 use std::fmt::Write as _;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// Resolution the vision models run at; the camera downsamples its native stream into this.
@@ -22,163 +25,141 @@ const TARGET_FPS: u32 = 30;
 const BENCH_FRAMES: u32 = 150;
 /// Frames averaged into the live FPS readout.
 const FPS_WINDOW: u32 = 30;
-/// Seconds without a detected hand before the pipeline enters idle mode.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Sleep between processed frames in idle mode, capping inference throughput to ~10 FPS.
 /// The camera pump still delivers frames; only the consumer slows down.
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-#[derive(Debug)]
+#[derive(Debug, Parser)]
+#[command(
+    name = "vision-pointer",
+    version,
+    about = "webcam hand landmark daemon",
+    after_help = "Environment:\n  VISION_POINTER_MODELS   Directory holding the .onnx assets (default: ./models)"
+)]
 struct Flags {
-    command: String,
-    camera: u32,
+    /// Command to run (default: bench)
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    /// Camera device index
+    #[arg(long, global = true, value_name = "N")]
+    camera: Option<u32>,
+
+    /// Active margin inset per frame edge, 0-0.45
+    #[arg(long, global = true, value_name = "F")]
+    margin: Option<f32>,
+
+    /// Pinch distance that clicks, in frame fractions
+    #[arg(
+        long = "pinch-threshold",
+        visible_alias = "pinch",
+        global = true,
+        value_name = "F"
+    )]
+    pinch: Option<f32>,
+
+    /// Path to config.toml (default: platform config directory)
+    #[arg(long = "config", global = true, value_name = "PATH")]
+    config_path: Option<PathBuf>,
+
+    /// Stop after N frames, 0 runs until interrupted (hands/run only)
+    #[arg(long, global = true, default_value_t = 0, value_name = "N")]
     frames: u32,
+
+    /// Palm boxes promoted to hands per frame
+    #[arg(
+        long = "max-hands",
+        global = true,
+        default_value_t = 1,
+        value_name = "N"
+    )]
     max_hands: usize,
+
+    /// Landmark score a hand needs to be reported, 0-1
+    #[arg(
+        long = "min-confidence",
+        global = true,
+        default_value_t = hands::HAND_PRESENCE_THRESHOLD,
+        value_name = "F"
+    )]
     min_confidence: f64,
-    alpha: f32,
-    margin: f32,
-    pinch: f32,
+
+    /// Cursor smoothing weight, 0-1: higher follows the hand, lower is glassy
+    #[arg(long, global = true, value_name = "F")]
+    alpha: Option<f32>,
+
+    /// Do not flip the horizontal axis (the cursor follows the raw camera view)
+    #[arg(long = "no-mirror", global = true)]
     no_mirror: bool,
+
+    /// Compute and print the cursor position without moving the real cursor
+    #[arg(long = "dry-run", global = true)]
     dry_run: bool,
+
+    /// Re-download models that are already present (fetch-models only)
+    #[arg(long, global = true)]
     force: bool,
+
+    /// Resolved configuration: file values with CLI overrides applied.
+    #[arg(skip)]
+    config: config::Config,
 }
 
-impl Default for Flags {
-    fn default() -> Self {
-        Flags {
-            command: String::from("bench"),
-            camera: 0,
-            frames: 0,
-            max_hands: 1,
-            min_confidence: hands::HAND_PRESENCE_THRESHOLD,
-            alpha: filter::DEFAULT_ALPHA,
-            margin: controller::ACTIVE_MARGIN,
-            pinch: controller::PINCH_CLICK_DISTANCE,
-            no_mirror: false,
-            dry_run: false,
-            force: false,
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Subcommand)]
+enum Command {
+    /// Capture frames and report the camera pipeline framerate
+    Bench,
+    /// Run the two-stage landmark pipeline over the live camera feed
+    Hands,
+    /// Drive the OS cursor from the index fingertip, pinch to click
+    Run,
+    /// Download the ONNX assets into ./models (nothing is fetched automatically)
+    FetchModels,
+    /// Print the input/output tensor contract of the installed models
+    Describe,
 }
 
 impl Flags {
-    fn parse(args: &[String]) -> Result<Flags> {
-        let mut rest = args.to_vec();
-        let mut flags = if rest
-            .first()
-            .is_some_and(|argument| !argument.starts_with('-'))
-        {
-            Flags {
-                command: rest.remove(0),
-                ..Flags::default()
-            }
-        } else {
-            Flags::default()
-        };
-
-        let mut index = 0;
-        while index < rest.len() {
-            let flag = rest[index].as_str();
-            index += 1;
-            match flag {
-                "--camera" => flags.camera = number(flag, value(&mut index, &rest, flag)?)?,
-                "--frames" => flags.frames = number(flag, value(&mut index, &rest, flag)?)?,
-                "--max-hands" => flags.max_hands = number(flag, value(&mut index, &rest, flag)?)?,
-                "--min-confidence" => {
-                    flags.min_confidence = number(flag, value(&mut index, &rest, flag)?)?
-                }
-                "--alpha" => flags.alpha = number(flag, value(&mut index, &rest, flag)?)?,
-                "--margin" => flags.margin = number(flag, value(&mut index, &rest, flag)?)?,
-                "--pinch" => flags.pinch = number(flag, value(&mut index, &rest, flag)?)?,
-                "--no-mirror" => flags.no_mirror = true,
-                "--dry-run" => flags.dry_run = true,
-                "--force" => flags.force = true,
-                "-h" | "--help" => flags.command = String::from("help"),
-                other => bail!("unknown option `{other}` - run `cargo run --release -- help`"),
-            }
+    /// Loads the config file, applies CLI overrides on top, then clamps to usable bounds.
+    fn resolve(mut self) -> Result<Self> {
+        let mut loaded = config::load(self.config_path.as_deref())?;
+        if let Some(camera) = self.camera {
+            loaded.camera_index = camera;
         }
-        Ok(flags)
+        if let Some(margin) = self.margin {
+            loaded.active_margin = margin;
+        }
+        if let Some(pinch) = self.pinch {
+            loaded.pinch_threshold = pinch;
+        }
+        if let Some(alpha) = self.alpha {
+            loaded.min_cutoff = f64::from(alpha.clamp(0.0, 1.0) * 4.0);
+        }
+        if self.no_mirror {
+            loaded.invert_x = false;
+        }
+        loaded.sanitize();
+        self.config = loaded;
+        Ok(self)
     }
-}
-
-/// Reads the value that follows a long option.
-fn value(index: &mut usize, rest: &[String], flag: &str) -> Result<String> {
-    if *index >= rest.len() {
-        bail!("`{flag}` requires a value");
-    }
-    let text = rest[*index].clone();
-    *index += 1;
-    Ok(text)
-}
-
-fn number<T: std::str::FromStr>(flag: &str, text: String) -> Result<T>
-where
-    T::Err: std::fmt::Display,
-{
-    text.parse::<T>()
-        .map_err(|why| anyhow::anyhow!("`{flag}` expects a number, got `{text}` ({why})"))
 }
 
 fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let flags = Flags::parse(&args)?;
-    match flags.command.as_str() {
-        "bench" => bench(&flags),
-        "hands" => hands(&flags),
-        "run" => run(&flags),
-        "fetch-models" => fetch_models(&flags),
-        "describe" => describe(),
-        "help" => {
-            usage();
-            Ok(())
-        }
-        other => {
-            usage();
-            bail!("unknown command `{other}`")
-        }
+    let flags = Flags::parse().resolve()?;
+    match flags.command.unwrap_or(Command::Bench) {
+        Command::Bench => bench(&flags),
+        Command::Hands => hands(&flags),
+        Command::Run => run(&flags),
+        Command::FetchModels => fetch_models(&flags),
+        Command::Describe => describe(),
     }
 }
 
-fn usage() {
-    println!(
-        "vision-pointer - webcam hand landmark daemon
-Usage:
-  cargo run --release -- [command] [options]
-
-Commands (default: bench)
-  bench          Capture {BENCH_FRAMES} frames and report the camera pipeline framerate
-  hands          Run the two-stage landmark pipeline over the live camera feed
-  run            Drive the OS cursor from the index fingertip, pinch to click
-  fetch-models   Download the ONNX assets into ./models (nothing is fetched automatically)
-  describe       Print the input/output tensor contract of the installed models
-  help           Show this message
-
-Options
-  --camera N          Camera device index (default: 0)
-  --frames N          Stop after N frames, 0 runs until interrupted (hands/run only)
-  --max-hands N       Palm boxes promoted to hands per frame (default: 1)
-  --min-confidence F  Landmark score a hand needs to be reported, 0-1 (default: 0.5)
-  --alpha F           Cursor smoothing weight, 0-1: higher follows the hand, lower is glassy
-                      (default: {DEFAULT_ALPHA})
-  --margin F          Active margin inset per frame edge, 0-0.45 (default: {ACTIVE_MARGIN})
-  --pinch F           Pinch distance that clicks, in frame fractions (default: {PINCH_CLICK_DISTANCE})
-  --no-mirror         Do not flip the horizontal axis (the cursor follows the raw camera view)
-  --dry-run           Compute and print the cursor position without moving the real cursor
-  --force             Re-download models that are already present (fetch-models only)
-
-Environment
-  VISION_POINTER_MODELS   Directory holding the .onnx assets (default: ./models)",
-        DEFAULT_ALPHA = filter::DEFAULT_ALPHA,
-        ACTIVE_MARGIN = controller::ACTIVE_MARGIN,
-        PINCH_CLICK_DISTANCE = controller::PINCH_CLICK_DISTANCE,
-    );
-}
-
-fn open_camera(flags: &Flags, header: &str) -> Result<CameraCapture> {
+fn open_camera(config: &config::Config, header: &str) -> Result<CameraCapture> {
     println!("============================================================");
     println!("  {header}");
     println!("============================================================");
-    let camera = CameraCapture::new(flags.camera, PROCESS_WIDTH, PROCESS_HEIGHT, TARGET_FPS)?;
+    let camera = CameraCapture::new(config, PROCESS_WIDTH, PROCESS_HEIGHT, TARGET_FPS)?;
     let stream = camera.stream_info();
     let (width, height) = camera.resolution();
     println!("Camera Stream Opened:");
@@ -205,7 +186,10 @@ fn open_camera(flags: &Flags, header: &str) -> Result<CameraCapture> {
 
 /// Phase 1: measure the capture path on its own.
 fn bench(flags: &Flags) -> Result<()> {
-    let mut camera = open_camera(flags, "Gesture Daemon - Phase 1: Camera Capture Benchmark")?;
+    let mut camera = open_camera(
+        &flags.config,
+        "Gesture Daemon - Phase 1: Camera Capture Benchmark",
+    )?;
 
     println!(
         "\nCapturing {BENCH_FRAMES} frames to measure zero-copy buffer & FPS performance...\n"
@@ -259,13 +243,17 @@ fn hands(flags: &Flags) -> Result<()> {
     let mut pipeline = HandPipeline::new(&environment)?
         .with_max_hands(flags.max_hands)?
         .with_hand_threshold(flags.min_confidence);
-    let mut camera = open_camera(flags, "Gesture Daemon - Phase 2: Hand Landmark Extraction")?;
+    let mut camera = open_camera(
+        &flags.config,
+        "Gesture Daemon - Phase 2: Hand Landmark Extraction",
+    )?;
 
     let (width, height) = camera.resolution();
     println!(
         "\nLandmark pipeline ready (max {} hand(s), min confidence {:.2}, processing {}x{}). Ctrl-C stops.\n",
         flags.max_hands, flags.min_confidence, width, height
     );
+    let idle_timeout = Duration::from_secs(flags.config.idle_timeout_secs);
 
     let started = Instant::now();
     let mut window = Instant::now();
@@ -293,11 +281,11 @@ fn hands(flags: &Flags) -> Result<()> {
         let hands = result
             .map_err(|why| anyhow::anyhow!("frame {captured}: landmark pipeline failed: {why}"))?;
         if hands.is_empty() {
-            if last_hand_seen.elapsed() > IDLE_TIMEOUT && !idle {
+            if last_hand_seen.elapsed() > idle_timeout && !idle {
                 idle = true;
                 println!(
                     "[idle] no hand for {:.1}s - throttling to ~10 FPS",
-                    IDLE_TIMEOUT.as_secs_f64()
+                    idle_timeout.as_secs_f64()
                 );
             }
         } else {
@@ -345,14 +333,16 @@ fn run(flags: &Flags) -> Result<()> {
         .with_max_hands(flags.max_hands)?
         .with_hand_threshold(flags.min_confidence);
     let mut pointer = MouseController::new()?
-        .with_alpha(flags.alpha)
-        .with_margin(flags.margin)
-        .with_pinch_distance(flags.pinch)
-        .with_mirror(!flags.no_mirror)
+        .with_filter(flags.config.min_cutoff, flags.config.beta)
+        .with_margin(flags.config.active_margin)
+        .with_pinch_distance(flags.config.pinch_threshold)
+        .with_click_cooldown(Duration::from_millis(flags.config.pinch_cooldown_ms))
+        .with_mirror(flags.config.invert_x)
         .with_dry_run(flags.dry_run);
-    let mut camera = open_camera(flags, "Gesture Daemon - Phase 3: Pointer Control")?;
+    let mut camera = open_camera(&flags.config, "Gesture Daemon - Phase 3: Pointer Control")?;
 
     let (width, height) = camera.resolution();
+    let idle_timeout = Duration::from_secs(flags.config.idle_timeout_secs);
     let (display_w, display_h) = pointer.display_size();
     println!(
         "\nPointer ready: frame {width}x{height} on a {display_w}x{display_h} display | {}{}\nCtrl-C stops.\n",
@@ -393,11 +383,11 @@ fn run(flags: &Flags) -> Result<()> {
         let report = match pilot {
             None => {
                 // Check idle transition: no hand present, see if we should throttle.
-                if last_hand_seen.elapsed() > IDLE_TIMEOUT && !idle {
+                if last_hand_seen.elapsed() > idle_timeout && !idle {
                     idle = true;
                     println!(
                         "[idle] no hand for {:.1}s - throttling to ~10 FPS",
-                        IDLE_TIMEOUT.as_secs_f64()
+                        idle_timeout.as_secs_f64()
                     );
                 }
                 pointer.reset();

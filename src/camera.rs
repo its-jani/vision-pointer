@@ -1,3 +1,4 @@
+use crate::config::Config;
 use anyhow::{Result, anyhow};
 use nokhwa::Camera;
 use nokhwa::pixel_format::RgbFormat;
@@ -85,7 +86,8 @@ pub struct CameraCapture {
 }
 
 impl CameraCapture {
-    pub fn new(index: u32, target_width: u32, target_height: u32, fps: u32) -> Result<Self> {
+    pub fn new(config: &Config, target_width: u32, target_height: u32, fps: u32) -> Result<Self> {
+        let index = config.camera_index;
         // Query available cameras to assist debugging
         if let Ok(devices) = nokhwa::query(ApiBackend::Auto) {
             println!("Found {} video input device(s):", devices.len());

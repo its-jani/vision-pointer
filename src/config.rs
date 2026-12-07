@@ -1,0 +1,229 @@
+//! External configuration loaded from the platform config directory.
+//!
+//! The daemon owns a small TOML file (`vision-pointer/config.toml` under `APPDATA` or
+//! `XDG_CONFIG_HOME`) holding the values that used to be constants: which camera to open, the
+//! pointer calibration, and the idle throttle. A missing file is generated with commented
+//! defaults on first run; CLI flags override whatever the file says.
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Runtime tuning, one field per knob that used to be a constant.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Camera device index handed to the capture backend.
+    pub camera_index: u32,
+    /// Fraction of the frame, measured from each edge, that maps outside the screen.
+    pub active_margin: f32,
+    /// Thumb-to-index distance (frame fractions) below which a pinch clicks.
+    pub pinch_threshold: f32,
+    /// Shortest spacing between injected clicks, in milliseconds.
+    pub pinch_cooldown_ms: u64,
+    /// 1-Euro position cutoff at zero velocity, in Hz.
+    pub min_cutoff: f64,
+    /// 1-Euro response to hand speed, in cutoff Hz per pixel/second.
+    pub beta: f64,
+    /// Seconds without a hand before the pipeline throttles to ~10 FPS.
+    pub idle_timeout_secs: u64,
+    /// Mirror the horizontal axis so the cursor follows the hand like a touch screen.
+    pub invert_x: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            camera_index: 0,
+            active_margin: 0.15,
+            pinch_threshold: 0.045,
+            pinch_cooldown_ms: 300,
+            min_cutoff: 1.0,
+            beta: 0.007,
+            idle_timeout_secs: 3,
+            invert_x: true,
+        }
+    }
+}
+
+impl Config {
+    /// Clamps values that would produce a degenerate mapping or filter.
+    pub fn sanitize(&mut self) {
+        self.active_margin = self.active_margin.clamp(0.0, 0.45);
+        self.pinch_threshold = self.pinch_threshold.clamp(0.0, 1.0);
+        self.min_cutoff = self.min_cutoff.max(0.0);
+        self.beta = self.beta.max(0.0);
+    }
+}
+
+/// `APPDATA` on Windows, `XDG_CONFIG_HOME` (or `~/.config`) elsewhere, then
+/// `vision-pointer/config.toml`.
+pub fn default_path() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from))
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("vision-pointer")
+        .join("config.toml")
+}
+
+/// Reads `path`, or the platform default when `path` is `None`. A missing file is created from
+/// [`default_toml`]; unusable files are reported with their path and fail the run.
+pub fn load(path: Option<&Path>) -> Result<Config> {
+    let path = path.map_or_else(default_path, Path::to_path_buf);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => {
+            if let Err(why) = write_default(&path) {
+                eprintln!(
+                    "Warning: could not write default configuration to {} ({why}); using defaults",
+                    path.display()
+                );
+            } else {
+                println!("Wrote default configuration to {}", path.display());
+            }
+            return Ok(Config::default());
+        }
+        Err(why) => {
+            return Err(why).with_context(|| format!("Failed to read {}", path.display()));
+        }
+    };
+
+    let mut config: Config =
+        toml::from_str(&text).with_context(|| format!("Failed to parse {}", path.display()))?;
+    config.sanitize();
+    Ok(config)
+}
+
+fn write_default(path: &Path) -> Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create {}", parent.display()))?;
+    }
+    fs::write(path, default_toml()).with_context(|| format!("Failed to write {}", path.display()))
+}
+
+/// Commented file written on first run. Values are interpolated from [`Config::default`] so the
+/// template cannot drift from the code.
+pub fn default_toml() -> String {
+    let defaults = Config::default();
+    format!(
+        r#"# vision-pointer configuration (generated on first run).
+# Restart the daemon after editing.
+
+# Camera device index passed to the capture backend.
+camera_index = {camera_index}
+
+# Fraction of each frame edge that maps outside the screen (0.0 - 0.45).
+active_margin = {active_margin:.3}
+
+# Thumb-to-index distance (frame fraction) below which a pinch clicks.
+pinch_threshold = {pinch_threshold:.3}
+
+# Minimum spacing between clicks, in milliseconds.
+pinch_cooldown_ms = {pinch_cooldown_ms}
+
+# 1-Euro filter cutoff at rest, in Hz. Higher tracks faster; lower smooths more.
+min_cutoff = {min_cutoff:.3}
+
+# 1-Euro speed response: extra cutoff per pixel/second of movement.
+beta = {beta:.3}
+
+# Seconds without a hand before the pipeline throttles to ~10 FPS.
+idle_timeout_secs = {idle_timeout_secs}
+
+# Mirror the horizontal axis so the cursor follows the hand like a touch screen.
+invert_x = {invert_x}
+"#,
+        camera_index = defaults.camera_index,
+        active_margin = defaults.active_margin,
+        pinch_threshold = defaults.pinch_threshold,
+        pinch_cooldown_ms = defaults.pinch_cooldown_ms,
+        min_cutoff = defaults.min_cutoff,
+        beta = defaults.beta,
+        idle_timeout_secs = defaults.idle_timeout_secs,
+        invert_x = defaults.invert_x,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(actual: f32, expected: f32) -> bool {
+        (actual - expected).abs() < f32::EPSILON
+    }
+
+    #[test]
+    fn defaults_match_the_calibrated_pointer() {
+        let config = Config::default();
+        assert_eq!(config.camera_index, 0);
+        assert!(close(config.active_margin, 0.15));
+        assert!(close(config.pinch_threshold, 0.045));
+        assert_eq!(config.pinch_cooldown_ms, 300);
+        assert_eq!(config.min_cutoff, 1.0);
+        assert_eq!(config.beta, 0.007);
+        assert_eq!(config.idle_timeout_secs, 3);
+        assert!(config.invert_x);
+    }
+
+    #[test]
+    fn default_config_serializes_and_round_trips() {
+        let config = Config::default();
+        let text = toml::to_string(&config).expect("serialize defaults");
+        let parsed: Config = toml::from_str(&text).expect("parse serialized defaults");
+        assert_eq!(parsed, config);
+    }
+
+    #[test]
+    fn the_generated_template_parses_back_to_the_defaults() {
+        let parsed: Config = toml::from_str(&default_toml()).expect("template is valid TOML");
+        assert_eq!(parsed, Config::default());
+        assert!(default_toml().contains('#'), "the template is commented");
+    }
+
+    #[test]
+    fn partial_toml_keeps_the_other_defaults() {
+        let parsed: Config =
+            toml::from_str("camera_index = 2\nactive_margin = 0.3\n").expect("partial TOML");
+        assert_eq!(parsed.camera_index, 2);
+        assert!(close(parsed.active_margin, 0.3));
+        assert_eq!(parsed.pinch_threshold, Config::default().pinch_threshold);
+        assert_eq!(parsed.invert_x, Config::default().invert_x);
+    }
+
+    #[test]
+    fn out_of_range_values_are_clamped() {
+        let mut config = Config {
+            active_margin: 2.0,
+            pinch_threshold: -1.0,
+            min_cutoff: -5.0,
+            beta: -1.0,
+            ..Config::default()
+        };
+        config.sanitize();
+        assert!(close(config.active_margin, 0.45));
+        assert!(close(config.pinch_threshold, 0.0));
+        assert_eq!(config.min_cutoff, 0.0);
+        assert_eq!(config.beta, 0.0);
+    }
+
+    #[test]
+    fn a_missing_file_is_created_with_the_defaults() {
+        let dir =
+            std::env::temp_dir().join(format!("vision-pointer-config-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("nested").join("config.toml");
+
+        let loaded = load(Some(&path)).expect("missing config is generated");
+
+        assert_eq!(loaded, Config::default());
+        assert!(path.is_file(), "{} was not written", path.display());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

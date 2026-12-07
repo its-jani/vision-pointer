@@ -102,7 +102,7 @@ Usage:
   cargo run --release -- [command] [options]
 
 Commands (default: bench)
-  bench          Capture 150 frames and report the camera pipeline framerate
+  bench          Capture frames and report the camera pipeline framerate
   hands          Run the two-stage landmark pipeline over the live camera feed
   run            Drive the OS cursor from the index fingertip, pinch to click
   fetch-models   Download the ONNX assets into ./models
@@ -110,14 +110,16 @@ Commands (default: bench)
   help           Show this message
 
 Options
-  --camera N          Camera device index (default: 0)
+  --camera N          Camera device index (default from config: 0)
   --frames N          Stop after N frames, 0 runs until interrupted (hands/run only)
   --max-hands N       Palm boxes promoted to hands per frame (default: 1)
   --min-confidence F  Landmark score a hand needs to be reported, 0-1 (default: 0.5)
   --alpha F           Cursor smoothing weight, 0-1: maps to 1-Euro min_cutoff
                       (default: 0.25 → 1.0 Hz)
   --margin F          Active margin inset per frame edge, 0-0.45 (default: 0.15)
-  --pinch F           Pinch distance that clicks, in frame fractions (default: 0.04)
+  --pinch-threshold F Pinch distance that clicks, in frame fractions (default: 0.045)
+                      (alias: --pinch)
+  --config PATH       Config file to load instead of the platform default
   --no-mirror         Do not flip the horizontal axis (the cursor follows the raw camera view)
   --dry-run           Compute and print the cursor position without moving the real cursor
   --force             Re-download models that are already present (fetch-models only)
@@ -126,11 +128,19 @@ Environment
   VISION_POINTER_MODELS   Directory holding the .onnx assets (default: ./models)
 ```
 
+## Configuration
+
+On first run the daemon writes a commented `vision-pointer/config.toml` under `%APPDATA%`
+(Windows) or `$XDG_CONFIG_HOME`/`~/.config` (elsewhere), then reads its camera index, pointer
+calibration, 1-Euro filter parameters, idle timeout, and mirroring from it. `--camera`,
+`--margin`, `--pinch-threshold`, and `--config <path>` override the file for one run; every
+value is clamped to a usable range on load.
+
 ## How It Works
 
 ### Capture
 
-1. `CameraCapture::new(0, 320, 240, 30)` opens camera index `0`, targeting a
+1. `CameraCapture::new(&config, 320, 240, 30)` opens the configured camera index, targeting a
    `320×240` processing buffer at 30 FPS.
 2. Available video devices are enumerated and printed.
 3. The driver's advertised format list is scored — frame rate first, then the 640×480 pixel

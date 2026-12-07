@@ -9,7 +9,7 @@
 //! `MOUSEEVENTF_ABSOLUTE`, which bypasses the "enhance pointer precision" acceleration curve that
 //! would otherwise make the mapping depend on how fast the hand moves.
 
-use crate::filter::{DEFAULT_BETA, DEFAULT_D_CUTOFF, OneEuroFilter2D};
+use crate::filter::{DEFAULT_D_CUTOFF, OneEuroFilter2D};
 use anyhow::{Context, Result, anyhow, bail};
 use enigo::{Button, Coordinate, Direction, Enigo, Mouse, Settings};
 use std::time::{Duration, Instant};
@@ -24,7 +24,7 @@ pub const ACTIVE_MARGIN: f32 = 0.15;
 /// Thumb-tip to index-tip distance (in frame fractions, see [`crate::hands::Hand::pinch_distance`])
 /// below which the pinch counts as a click. Touching tips measure ~0; 0.04 is roughly 13 px apart
 /// on a 320-wide frame.
-pub const PINCH_CLICK_DISTANCE: f32 = 0.04;
+pub const PINCH_CLICK_DISTANCE: f32 = 0.045;
 /// Shortest spacing between injected clicks, so one sustained pinch is one click and a shaky hold
 /// cannot rattle off double-clicks.
 pub const CLICK_COOLDOWN: Duration = Duration::from_millis(300);
@@ -37,6 +37,7 @@ pub struct MouseController {
     display: (i32, i32),
     margin: f32,
     pinch_distance: f32,
+    click_cooldown: Duration,
     /// The webcam feed is not mirrored, so a hand moving right appears to move right in the frame
     /// while the person is moving it left. Mirroring the horizontal axis makes the cursor follow
     /// the hand the way a touch screen does.
@@ -99,6 +100,7 @@ impl MouseController {
             display,
             margin: ACTIVE_MARGIN,
             pinch_distance: PINCH_CLICK_DISTANCE,
+            click_cooldown: CLICK_COOLDOWN,
             mirror_x: true,
             dry_run: false,
             last_click: None,
@@ -107,13 +109,10 @@ impl MouseController {
         })
     }
 
-    /// Maps the legacy 0-1 smoothing slider onto the 1-Euro filter's `min_cutoff`.
-    ///
-    /// alpha 0.25 (old EMA default) maps to 1.0 Hz, alpha 1.0 maps to 4.0 Hz (nearly
-    /// passthrough at 30 FPS), and alpha 0.0 maps to 0 Hz (maximum smoothing).
-    pub fn with_alpha(mut self, alpha: f32) -> Self {
-        let min_cutoff = alpha.clamp(0.0, 1.0) * 4.0;
-        self.filter = OneEuroFilter2D::with_parameters(min_cutoff, DEFAULT_BETA, DEFAULT_D_CUTOFF);
+    /// Replaces the smoothing parameters. Negative values are floored by the filter itself.
+    pub fn with_filter(mut self, min_cutoff: f64, beta: f64) -> Self {
+        self.filter =
+            OneEuroFilter2D::with_parameters(min_cutoff as f32, beta as f32, DEFAULT_D_CUTOFF);
         self
     }
 
@@ -125,6 +124,11 @@ impl MouseController {
 
     pub fn with_pinch_distance(mut self, threshold: f32) -> Self {
         self.pinch_distance = threshold.max(0.0);
+        self
+    }
+
+    pub fn with_click_cooldown(mut self, cooldown: Duration) -> Self {
+        self.click_cooldown = cooldown;
         self
     }
 
@@ -197,9 +201,9 @@ impl MouseController {
     /// Clicks when a pinch starts.
     ///
     /// A click fires on the frame where the distance first drops under the threshold, and not again
-    /// until the fingertips separate past it and [`CLICK_COOLDOWN`] has passed. Edge-triggering is
-    /// what keeps a sustained pinch - which is how people naturally hold a click - from becoming a
-    /// machine gun of clicks every 300 ms.
+    /// until the fingertips separate past it and the configured cooldown has passed. Edge-triggering
+    /// is what keeps a sustained pinch - which is how people naturally hold a click - from becoming
+    /// a machine gun of clicks every 300 ms.
     pub fn process_click(&mut self, pinch_dist: f32) -> bool {
         let pinched = pinch_dist < self.pinch_distance;
         let started = pinched && !self.pinching;
@@ -208,7 +212,7 @@ impl MouseController {
             return false;
         }
         if let Some(previous) = self.last_click
-            && previous.elapsed() < CLICK_COOLDOWN
+            && previous.elapsed() < self.click_cooldown
         {
             return false;
         }
