@@ -45,8 +45,8 @@ impl Default for Config {
             pinch_cooldown_ms: 300,
             drag_hold_ms: 220,
             scroll_sensitivity: 15.0,
-            min_cutoff: 1.0,
-            beta: 0.007,
+            min_cutoff: 1.2,
+            beta: 0.015,
             idle_timeout_secs: 3,
             invert_x: true,
         }
@@ -183,8 +183,8 @@ mod tests {
         assert_eq!(config.pinch_cooldown_ms, 300);
         assert_eq!(config.drag_hold_ms, 220);
         assert_eq!(config.scroll_sensitivity, 15.0);
-        assert_eq!(config.min_cutoff, 1.0);
-        assert_eq!(config.beta, 0.007);
+        assert_eq!(config.min_cutoff, 1.2);
+        assert_eq!(config.beta, 0.015);
         assert_eq!(config.idle_timeout_secs, 3);
         assert!(config.invert_x);
     }

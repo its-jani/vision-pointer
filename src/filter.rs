@@ -33,15 +33,17 @@ use std::time::Instant;
 /// Weight of the newest sample. 0.25 removes most fingertip jitter at ~30 FPS without the cursor
 /// feeling detached from the hand.
 pub const DEFAULT_ALPHA: f32 = 0.25;
-/// Cutoff (Hz) of the position filter at zero velocity. 1.0 Hz attenuates the few-pixel tremor a
-/// stationary fingertip measures, while a deliberate move at >1 Hz comes through.
-pub const DEFAULT_MIN_CUTOFF: f32 = 1.0;
+/// Cutoff (Hz) of the position filter at zero velocity. 1.2 Hz attenuates the few-pixel tremor
+/// a stationary fingertip measures, while a deliberate move comes through.
+pub const DEFAULT_MIN_CUTOFF: f32 = 1.2;
 /// Cutoff (Hz) added per screen-pixel-per-second of hand movement. The constant is from the 1-Euro
 /// paper's mouse demonstration, whose units match a display-mapped cursor: a slow 100 px/s drift
-/// raises the cutoff to 1.7 Hz, a 1000 px/s sweep to 8 Hz - nearly passthrough.
-pub const DEFAULT_BETA: f32 = 0.007;
-/// Cutoff (Hz) of the velocity estimator itself. The raw derivative amplifies high-frequency jitter
-/// (differencing is a high-pass), so it gets its own low-pass at the same default as the position.
+/// raises the cutoff from 1.2 to 2.7 Hz, a 1000 px/s sweep to 16.2 Hz - nearly passthrough.
+pub const DEFAULT_BETA: f32 = 0.015;
+/// Cutoff (Hz) of the velocity estimator itself. Kept at 1.0 Hz independently of the position
+/// tuning: the raw derivative amplifies high-frequency jitter (differencing is a high-pass), so
+/// it gets its own steady low-pass that only decides how fast `beta` reacts, never how the cursor
+/// is smoothed.
 pub const DEFAULT_D_CUTOFF: f32 = 1.0;
 
 /// Smooths a screen coordinate pair.
@@ -355,19 +357,19 @@ mod tests {
     #[test]
     fn hovering_is_filtered_far_harder_than_a_sweep() {
         // The cutoff transition, against the fixed-alpha baseline. A slow 300 px/s drift trails
-        // the hand by `v * (1 - a) / a` = 30 px with the old always-glassy alpha of 0.25; the
-        // 1-Euro filter settles on a higher effective cutoff for the same motion and trails by
-        // about half that. A fast 2700 px/s sweep still trails a few pixels - a first-order
-        // filter always does - but its *relative* lag is what the user perceives as drag.
+        // the hand by `v * (1 - a) / a` = 30 px with the fixed alpha of 0.25; the 1-Euro filter
+        // settles on a higher effective cutoff for the same motion and trails under a third of
+        // that. A fast 2700 px/s sweep still trails about a dozen pixels - a first-order filter
+        // always does - but its *relative* lag is what the user perceives as drag.
         let slow_lag = sweep_lag(OneEuroFilter2D::new(), 10.0, 30);
         let fast_lag = sweep_lag(OneEuroFilter2D::new(), 90.0, 14);
         assert!(
-            (slow_lag - 15.5).abs() < 8.0,
-            "300 px/s drift should trail ~16 px, lag = {slow_lag}"
+            (slow_lag - 8.4).abs() < 5.0,
+            "300 px/s drift should trail ~8 px, lag = {slow_lag}"
         );
         assert!(
-            (fast_lag - 23.6).abs() < 15.0,
-            "2700 px/s sweep should trail tens of px, lag = {fast_lag}"
+            (fast_lag - 11.3).abs() < 8.0,
+            "2700 px/s sweep should trail ~11 px, lag = {fast_lag}"
         );
         let baseline_slow = 10.0 * (1.0 - DEFAULT_ALPHA) / DEFAULT_ALPHA;
         assert!(
@@ -388,12 +390,12 @@ mod tests {
         let slow = filter.alpha_at(30.0, 0.0);
         let fast = filter.alpha_at(30.0, 2700.0);
         assert!(
-            slow < 0.2,
-            "1 Hz cutoff at 30 FPS is heavy smoothing, alpha = {slow}"
+            slow < 0.25,
+            "1.2 Hz cutoff at 30 FPS is heavy smoothing, alpha = {slow}"
         );
         assert!(
             fast > 0.75,
-            "20 Hz cutoff at 30 FPS is close to passthrough, alpha = {fast}"
+            "the raised cutoff at 30 FPS is close to passthrough, alpha = {fast}"
         );
         assert!(fast > slow, "cutoff must rise with velocity");
     }

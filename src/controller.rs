@@ -36,6 +36,9 @@ pub const SCROLL_SENSITIVITY: f64 = 15.0;
 /// Consecutive frames a posture must persist before it changes the gesture mode. This is what
 /// keeps a one-frame landmark flicker from toggling scrolling or dropping a drag.
 const MODE_DEBOUNCE_FRAMES: u8 = 2;
+/// Largest fingertip step, in normalized frame units, trusted within one frame. A bigger jump is
+/// held back until the following frame confirms it did not snap back.
+const SPIKE_THRESHOLD: f32 = 0.25;
 
 /// The stable posture the hand is holding, after debouncing.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -226,6 +229,64 @@ impl GestureTracker {
     }
 }
 
+/// Holds back single-frame fingertip teleports until the next frame confirms them.
+///
+/// A landmark glitch can move the reported tip by a large fraction of the frame for one frame;
+/// feeding that to the pointer filter throws the cursor across the screen. A real fast move
+/// produces the same big step on two consecutive frames, so the candidate is remembered and
+/// accepted as soon as the next frame lands near it.
+#[derive(Copy, Clone, Debug)]
+struct SpikeGuard {
+    /// Last point accepted, in frame pixels.
+    last: Option<(f32, f32)>,
+    /// Rejected candidate awaiting confirmation, in frame pixels.
+    pending: Option<(f32, f32)>,
+}
+
+impl SpikeGuard {
+    const fn new() -> Self {
+        Self {
+            last: None,
+            pending: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.last = None;
+        self.pending = None;
+    }
+
+    /// Returns the point to feed the cursor: the new point when plausible or confirmed, otherwise
+    /// the last accepted point while the jump waits for confirmation.
+    fn step(&mut self, x: f32, y: f32, frame_w: u32, frame_h: u32) -> (f32, f32) {
+        let Some(last) = self.last else {
+            self.last = Some((x, y));
+            return (x, y);
+        };
+        if normalized_distance((x, y), last, frame_w, frame_h) <= SPIKE_THRESHOLD {
+            self.last = Some((x, y));
+            self.pending = None;
+            return (x, y);
+        }
+        if let Some(pending) = self.pending
+            && normalized_distance((x, y), pending, frame_w, frame_h) <= SPIKE_THRESHOLD
+        {
+            self.last = Some((x, y));
+            self.pending = None;
+            return (x, y);
+        }
+        self.pending = Some((x, y));
+        last
+    }
+}
+
+/// Euclidean step between two frame-pixel points, in frame-width/height fractions.
+fn normalized_distance(a: (f32, f32), b: (f32, f32), frame_w: u32, frame_h: u32) -> f32 {
+    let dx = (a.0 - b.0) / frame_w.max(1) as f32;
+    let dy = (a.1 - b.1) / frame_h.max(1) as f32;
+    (dx * dx + dy * dy).sqrt()
+}
+
 /// Drives the real cursor.
 pub struct MouseController {
     enigo: Enigo,
@@ -242,6 +303,7 @@ pub struct MouseController {
     /// Last coordinate mapped, for the status line and for `dry_run`.
     last_position: Option<(i32, i32)>,
     gestures: GestureTracker,
+    spikes: SpikeGuard,
 }
 
 /// Frame pixels -> display pixels: mirror, apply the active-margin inset, then scale.
@@ -296,6 +358,7 @@ impl MouseController {
             dry_run: false,
             last_position: None,
             gestures: GestureTracker::new(),
+            spikes: SpikeGuard::new(),
         })
     }
 
@@ -380,6 +443,7 @@ impl MouseController {
         if frame_w == 0 || frame_h == 0 {
             bail!("cannot map onto the display from a {frame_w}x{frame_h} frame");
         }
+        let (raw_x, raw_y) = self.spikes.step(raw_x, raw_y, frame_w, frame_h);
         let (target_x, target_y) = map_point(
             raw_x,
             raw_y,
@@ -446,6 +510,7 @@ impl MouseController {
     /// A drag is released so the button cannot stay stuck down.
     pub fn reset(&mut self) {
         self.filter.reset();
+        self.spikes.reset();
         let was_dragging = self.gestures.dragging;
         self.gestures.reset();
         if was_dragging && !self.dry_run {
@@ -693,5 +758,42 @@ mod tests {
         let up = tracker.update(0.2, pointing(), MID, at(400));
         assert!(up.pressed && up.released);
         assert!(!up.clicked);
+    }
+
+    #[test]
+    fn a_single_frame_spike_is_rejected_until_confirmed() {
+        let mut guard = SpikeGuard::new();
+        assert_eq!(guard.step(160.0, 120.0, 320, 240), (160.0, 120.0));
+        assert_eq!(guard.step(162.0, 121.0, 320, 240), (162.0, 121.0));
+
+        // 98 px horizontally is > 0.25 frame widths: a teleport, so hold the last point.
+        let held = guard.step(260.0, 120.0, 320, 240);
+        assert_eq!(held, (162.0, 121.0), "the spike must not reach the cursor");
+
+        // The next frame lands back near the hand: the spike never happened.
+        assert_eq!(guard.step(163.0, 121.0, 320, 240), (163.0, 121.0));
+        assert_eq!(guard.step(164.0, 121.0, 320, 240), (164.0, 121.0));
+    }
+
+    #[test]
+    fn a_sustained_two_frame_jump_is_accepted() {
+        let mut guard = SpikeGuard::new();
+        assert_eq!(guard.step(40.0, 120.0, 320, 240), (40.0, 120.0));
+
+        // First frame of a genuine jump is held...
+        assert_eq!(guard.step(240.0, 120.0, 320, 240), (40.0, 120.0));
+        // ...and the following frame near the same place confirms it.
+        assert_eq!(guard.step(242.0, 121.0, 320, 240), (242.0, 121.0));
+
+        // Normal motion continues immediately after confirmation.
+        assert_eq!(guard.step(243.0, 121.0, 320, 240), (243.0, 121.0));
+    }
+
+    #[test]
+    fn a_reset_lets_the_next_sample_seed_without_confirmation() {
+        let mut guard = SpikeGuard::new();
+        guard.step(40.0, 120.0, 320, 240);
+        guard.reset();
+        assert_eq!(guard.step(300.0, 30.0, 320, 240), (300.0, 30.0));
     }
 }
