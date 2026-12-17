@@ -84,6 +84,9 @@ const FINGER_EXTENDED_RATIO: f64 = 1.4;
 /// Tip-to-base distance below this multiple means the finger is curled: the tip has come back to
 /// the middle joint or further. The gap between the two ratios is the hysteresis band.
 const FINGER_FOLDED_RATIO: f64 = 1.15;
+/// Floor for the palm length used to normalize the pinch gap, so a degenerate wrist/MCP pair
+/// cannot divide by zero.
+const MIN_PALM_LENGTH: f64 = 1.0;
 
 /// One keypoint. Screen landmarks are in frame pixels (`z` is relative to the wrist); world
 /// landmarks are the model's metric coordinates, origin at the wrist, unit-agnostic.
@@ -978,16 +981,16 @@ impl Hand {
         self.world_landmarks[INDEX_FINGER_TIP].z
     }
 
-    /// Thumb-tip to index-tip distance, normalised the way MediaPipe landmarks are: `x` over the
-    /// frame width, `y` over the frame height. Working in frame fractions rather than pixels keeps
-    /// the number comparable across processing resolutions; touching tips approach 0, and a hand
-    /// that fills a 320x240 frame rests near 0.1-0.2.
-    pub fn pinch_distance(&self, frame_w: u32, frame_h: u32) -> f32 {
-        let thumb = self.landmarks[THUMB_TIP];
-        let index = self.landmarks[INDEX_FINGER_TIP];
-        let dx = (thumb.x - index.x) / f64::from(frame_w.max(1));
-        let dy = (thumb.y - index.y) / f64::from(frame_h.max(1));
-        (dx * dx + dy * dy).sqrt() as f32
+    /// Thumb-tip to index-tip gap divided by the wrist-to-middle-MCP palm length.
+    ///
+    /// Both distances are in frame pixels, so moving the hand toward or away from the camera
+    /// scales them together and leaves the ratio unchanged. Touching tips approach 0; a
+    /// comfortable pointing hand sits near 0.2-0.4. The palm floor keeps a degenerate wrist/MCP
+    /// pair from dividing by zero.
+    pub fn pinch_ratio(&self) -> f32 {
+        let gap = landmark_distance(self.landmarks[THUMB_TIP], self.landmarks[INDEX_FINGER_TIP]);
+        let palm = landmark_distance(self.landmarks[0], self.landmarks[MIDDLE_FINGER_BASE]);
+        (gap / palm.max(MIN_PALM_LENGTH)) as f32
     }
 
     /// True when a finger is straight, judged from its own proportions so the answer does not
@@ -1004,9 +1007,7 @@ impl Hand {
 
     /// Flat distance between two keypoints, in frame pixels.
     fn distance(&self, a: usize, b: usize) -> f64 {
-        let dx = self.landmarks[a].x - self.landmarks[b].x;
-        let dy = self.landmarks[a].y - self.landmarks[b].y;
-        (dx * dx + dy * dy).sqrt()
+        landmark_distance(self.landmarks[a], self.landmarks[b])
     }
 
     /// Which fingers are straight and which are curled.
@@ -1031,6 +1032,13 @@ impl Hand {
             pinky_folded: self.finger_folded(PINKY_BASE, PINKY_PIPE, PINKY_TIP),
         }
     }
+}
+
+/// Flat distance between two landmarks, in frame pixels.
+fn landmark_distance(a: Landmark, b: Landmark) -> f64 {
+    let dx = a.x - b.x;
+    let dy = a.y - b.y;
+    (dx * dx + dy * dy).sqrt()
 }
 
 /// Which fingers are straight and which are curled, from the 21 screen keypoints.
@@ -1307,33 +1315,47 @@ mod tests {
     }
 
     #[test]
-    fn pinch_distance_is_measured_in_frame_fractions() {
-        let mut hand = synthetic_hand(true, false, false, false);
-        hand.landmarks[THUMB_TIP] = Landmark {
-            x: 100.0,
-            y: 100.0,
+    fn pinch_ratio_is_invariant_to_hand_distance() {
+        let mut near = synthetic_hand(true, false, false, false);
+        // Thumb tip and index tip 20 px apart; wrist to middle MCP is 50 px -> ratio 0.4.
+        near.landmarks[THUMB_TIP] = Landmark {
+            x: 150.0,
+            y: 130.0,
             z: 0.0,
         };
-        hand.landmarks[INDEX_FINGER_TIP] = Landmark {
-            x: 100.0,
-            y: 100.0,
+        near.landmarks[INDEX_FINGER_TIP] = Landmark {
+            x: 170.0,
+            y: 130.0,
             z: 0.0,
         };
-        assert_eq!(
-            hand.pinch_distance(320, 240),
-            0.0,
-            "touching tips must read as zero"
-        );
-        hand.landmarks[INDEX_FINGER_TIP] = Landmark {
-            x: 132.0,
-            y: 100.0,
+        near.landmarks[0] = Landmark {
+            x: 160.0,
+            y: 200.0,
             z: 0.0,
         };
-        let pinch = hand.pinch_distance(320, 240);
+        near.landmarks[MIDDLE_FINGER_BASE] = Landmark {
+            x: 160.0,
+            y: 150.0,
+            z: 0.0,
+        };
+        let near_ratio = near.pinch_ratio();
+        assert!((near_ratio - 0.4).abs() < 1e-6, "near ratio = {near_ratio}");
+
+        // The same gesture with the hand twice as far away: every point shrinks toward the image
+        // centre by half, and the palm-normalized ratio must not change.
+        let mut far = near;
+        for landmark in &mut far.landmarks {
+            landmark.x = 160.0 + (landmark.x - 160.0) * 0.5;
+            landmark.y = 120.0 + (landmark.y - 120.0) * 0.5;
+        }
+        let far_ratio = far.pinch_ratio();
         assert!(
-            (pinch - 0.1).abs() < 1e-6,
-            "32 px apart on a 320-wide frame = 0.1, got {pinch}"
+            (far_ratio - near_ratio).abs() < 1e-6,
+            "distance-invariant ratio: near {near_ratio}, far {far_ratio}"
         );
+
+        far.landmarks[INDEX_FINGER_TIP] = far.landmarks[THUMB_TIP];
+        assert_eq!(far.pinch_ratio(), 0.0, "touching tips must read as zero");
     }
 
     #[test]

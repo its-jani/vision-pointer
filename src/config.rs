@@ -18,8 +18,10 @@ pub struct Config {
     pub camera_index: u32,
     /// Fraction of the frame, measured from each edge, that maps outside the screen.
     pub active_margin: f32,
-    /// Thumb-to-index distance (frame fractions) below which a pinch clicks.
-    pub pinch_threshold: f32,
+    /// Palm-normalized thumb-to-index gap below which a pinch presses.
+    pub pinch_press_ratio: f32,
+    /// Palm-normalized gap above which a held pinch releases (hysteresis: looser than press).
+    pub pinch_release_ratio: f32,
     /// Shortest spacing between injected clicks, in milliseconds.
     pub pinch_cooldown_ms: u64,
     /// A pinch held at least this long becomes a drag, in milliseconds.
@@ -41,7 +43,8 @@ impl Default for Config {
         Config {
             camera_index: 0,
             active_margin: 0.15,
-            pinch_threshold: 0.045,
+            pinch_press_ratio: 0.35,
+            pinch_release_ratio: 0.45,
             pinch_cooldown_ms: 300,
             drag_hold_ms: 220,
             scroll_sensitivity: 15.0,
@@ -57,7 +60,10 @@ impl Config {
     /// Clamps values that would produce a degenerate mapping or filter.
     pub fn sanitize(&mut self) {
         self.active_margin = self.active_margin.clamp(0.0, 0.45);
-        self.pinch_threshold = self.pinch_threshold.clamp(0.0, 1.0);
+        self.pinch_press_ratio = self.pinch_press_ratio.clamp(0.0, 1.0);
+        self.pinch_release_ratio = self.pinch_release_ratio.clamp(0.0, 2.0);
+        // Hysteresis needs the release edge at or above the press edge.
+        self.pinch_release_ratio = self.pinch_release_ratio.max(self.pinch_press_ratio);
         self.scroll_sensitivity = self.scroll_sensitivity.max(0.001);
         self.min_cutoff = self.min_cutoff.max(0.0);
         self.beta = self.beta.max(0.0);
@@ -129,8 +135,11 @@ camera_index = {camera_index}
 # Fraction of each frame edge that maps outside the screen (0.0 - 0.45).
 active_margin = {active_margin:.3}
 
-# Thumb-to-index distance (frame fraction) below which a pinch clicks.
-pinch_threshold = {pinch_threshold:.3}
+# Palm-normalized thumb/index gap (gap / wrist-to-middle-MCP) below which a pinch presses.
+pinch_press_ratio = {pinch_press_ratio:.2}
+
+# Gap above which a held pinch releases; looser than the press threshold (hysteresis).
+pinch_release_ratio = {pinch_release_ratio:.2}
 
 # Minimum spacing between clicks, in milliseconds.
 pinch_cooldown_ms = {pinch_cooldown_ms}
@@ -155,7 +164,8 @@ invert_x = {invert_x}
 "#,
         camera_index = defaults.camera_index,
         active_margin = defaults.active_margin,
-        pinch_threshold = defaults.pinch_threshold,
+        pinch_press_ratio = defaults.pinch_press_ratio,
+        pinch_release_ratio = defaults.pinch_release_ratio,
         pinch_cooldown_ms = defaults.pinch_cooldown_ms,
         drag_hold_ms = defaults.drag_hold_ms,
         scroll_sensitivity = defaults.scroll_sensitivity,
@@ -179,7 +189,8 @@ mod tests {
         let config = Config::default();
         assert_eq!(config.camera_index, 0);
         assert!(close(config.active_margin, 0.15));
-        assert!(close(config.pinch_threshold, 0.045));
+        assert!(close(config.pinch_press_ratio, 0.35));
+        assert!(close(config.pinch_release_ratio, 0.45));
         assert_eq!(config.pinch_cooldown_ms, 300);
         assert_eq!(config.drag_hold_ms, 220);
         assert_eq!(config.scroll_sensitivity, 15.0);
@@ -210,7 +221,14 @@ mod tests {
             toml::from_str("camera_index = 2\nactive_margin = 0.3\n").expect("partial TOML");
         assert_eq!(parsed.camera_index, 2);
         assert!(close(parsed.active_margin, 0.3));
-        assert_eq!(parsed.pinch_threshold, Config::default().pinch_threshold);
+        assert_eq!(
+            parsed.pinch_press_ratio,
+            Config::default().pinch_press_ratio
+        );
+        assert_eq!(
+            parsed.pinch_release_ratio,
+            Config::default().pinch_release_ratio
+        );
         assert_eq!(parsed.drag_hold_ms, Config::default().drag_hold_ms);
         assert_eq!(
             parsed.scroll_sensitivity,
@@ -223,7 +241,8 @@ mod tests {
     fn out_of_range_values_are_clamped() {
         let mut config = Config {
             active_margin: 2.0,
-            pinch_threshold: -1.0,
+            pinch_press_ratio: 5.0,
+            pinch_release_ratio: -1.0,
             scroll_sensitivity: 0.0,
             min_cutoff: -5.0,
             beta: -1.0,
@@ -231,10 +250,41 @@ mod tests {
         };
         config.sanitize();
         assert!(close(config.active_margin, 0.45));
-        assert!(close(config.pinch_threshold, 0.0));
+        assert!(close(config.pinch_press_ratio, 1.0));
+        assert!(
+            close(config.pinch_release_ratio, 1.0),
+            "release is clamped and never tighter than press"
+        );
         assert_eq!(config.scroll_sensitivity, 0.001);
         assert_eq!(config.min_cutoff, 0.0);
         assert_eq!(config.beta, 0.0);
+    }
+
+    #[test]
+    fn pinch_hysteresis_is_clamped_so_release_is_never_tighter_than_press() {
+        let mut config = Config {
+            pinch_press_ratio: 0.6,
+            pinch_release_ratio: 0.3,
+            ..Config::default()
+        };
+        config.sanitize();
+        assert!(close(config.pinch_release_ratio, 0.6));
+    }
+
+    #[test]
+    fn old_pinch_threshold_key_is_ignored_and_new_ratios_take_defaults() {
+        // Config files written before palm-normalized pinch still parse: the unknown old key is
+        // ignored, and serde's container default fills the new hysteresis fields.
+        let parsed: Config =
+            toml::from_str("pinch_threshold = 0.045\n").expect("old TOML still parses");
+        assert_eq!(
+            parsed.pinch_press_ratio,
+            Config::default().pinch_press_ratio
+        );
+        assert_eq!(
+            parsed.pinch_release_ratio,
+            Config::default().pinch_release_ratio
+        );
     }
 
     #[test]

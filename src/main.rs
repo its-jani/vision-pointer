@@ -49,7 +49,7 @@ struct Flags {
     #[arg(long, global = true, value_name = "F")]
     margin: Option<f32>,
 
-    /// Pinch distance that clicks, in frame fractions
+    /// Palm-normalized pinch ratio (tip gap / palm length) that presses, 0-1
     #[arg(
         long = "pinch-threshold",
         visible_alias = "pinch",
@@ -130,7 +130,7 @@ impl Flags {
             loaded.active_margin = margin;
         }
         if let Some(pinch) = self.pinch {
-            loaded.pinch_threshold = pinch;
+            loaded.pinch_press_ratio = pinch;
         }
         if let Some(alpha) = self.alpha {
             loaded.min_cutoff = f64::from(alpha.clamp(0.0, 1.0) * 4.0);
@@ -335,7 +335,10 @@ fn run(flags: &Flags) -> Result<()> {
     let mut pointer = MouseController::new()?
         .with_filter(flags.config.min_cutoff, flags.config.beta)
         .with_margin(flags.config.active_margin)
-        .with_pinch_distance(flags.config.pinch_threshold)
+        .with_pinch_thresholds(
+            flags.config.pinch_press_ratio,
+            flags.config.pinch_release_ratio,
+        )
         .with_click_cooldown(Duration::from_millis(flags.config.pinch_cooldown_ms))
         .with_drag_hold(Duration::from_millis(flags.config.drag_hold_ms))
         .with_scroll_sensitivity(flags.config.scroll_sensitivity)
@@ -418,7 +421,7 @@ fn run(flags: &Flags) -> Result<()> {
                     );
                 }
                 last_hand_seen = Instant::now();
-                let pinch = hand.pinch_distance(width, height);
+                let pinch = hand.pinch_ratio();
                 // A pinch curls the index finger, so it is scored on every tracked frame rather
                 // than only while pointing. The same frame also decides whether this pinch is a
                 // click, a drag, or whether two fingers are scrolling instead.

@@ -23,10 +23,14 @@ use std::time::{Duration, Instant};
 /// and edges are reached by pointing comfortably inside the frame, instead of by putting the
 /// fingertip against the edge of the camera view where the crop goes unreliable.
 pub const ACTIVE_MARGIN: f32 = 0.15;
-/// Thumb-tip to index-tip distance (in frame fractions, see [`crate::hands::Hand::pinch_distance`])
-/// below which the pinch counts as a gesture. Touching tips measure ~0; 0.045 is roughly 14 px
-/// apart on a 320-wide frame.
-pub const PINCH_CLICK_DISTANCE: f32 = 0.045;
+/// Palm-normalized thumb-to-index gap (see [`crate::hands::Hand::pinch_ratio`]) below which a
+/// pinch can start. Touching tips measure ~0.
+pub const PINCH_PRESS_RATIO: f32 = 0.35;
+/// Palm-normalized gap above which a held pinch releases. Looser than the press threshold so a
+/// shaky hold cannot chatter between states.
+pub const PINCH_RELEASE_RATIO: f32 = 0.45;
+/// Consecutive sub-threshold frames needed before a pinch starts.
+const PINCH_DEBOUNCE_FRAMES: u8 = 2;
 /// Shortest spacing between injected clicks, so a shaky hold cannot rattle off double-clicks.
 pub const CLICK_COOLDOWN: Duration = Duration::from_millis(300);
 /// A pinch held this long becomes a drag instead of a click.
@@ -75,7 +79,10 @@ struct GestureTracker {
     pinch_started: Option<Instant>,
     dragging: bool,
     last_click: Option<Instant>,
-    pinch_threshold: f32,
+    pinch_press: f32,
+    pinch_release: f32,
+    /// Consecutive frames below the press threshold; a pinch starts on the second.
+    pinch_pending: u8,
     drag_hold: Duration,
     click_cooldown: Duration,
     scroll_sensitivity: f64,
@@ -96,7 +103,9 @@ impl GestureTracker {
             pinch_started: None,
             dragging: false,
             last_click: None,
-            pinch_threshold: PINCH_CLICK_DISTANCE,
+            pinch_press: PINCH_PRESS_RATIO,
+            pinch_release: PINCH_RELEASE_RATIO,
+            pinch_pending: 0,
             drag_hold: DRAG_HOLD,
             click_cooldown: CLICK_COOLDOWN,
             scroll_sensitivity: SCROLL_SENSITIVITY,
@@ -152,46 +161,55 @@ impl GestureTracker {
         }
         outcome.gesture = self.stable;
 
-        let pinched = pinch < self.pinch_threshold;
-        if pinched {
-            if !self.pinching {
+        if self.pinching {
+            // Hysteresis: stay pinched until the gap passes the looser release threshold.
+            if pinch > self.pinch_release {
+                self.pinching = false;
+                self.pinch_pending = 0;
+                let held = self.pinch_started.take().map_or(Duration::ZERO, |started| {
+                    now.saturating_duration_since(started)
+                });
+                if self.dragging {
+                    self.dragging = false;
+                    outcome.released = true;
+                } else if held >= self.drag_hold {
+                    // No frame landed between the hold threshold and the release; still honour the
+                    // drag so a slow frame rate cannot turn a held pinch into a click.
+                    outcome.pressed = true;
+                    outcome.released = true;
+                } else if self.last_click.is_none_or(|previous| {
+                    now.saturating_duration_since(previous) >= self.click_cooldown
+                }) {
+                    self.last_click = Some(now);
+                    outcome.clicked = true;
+                }
+                self.scroll_anchor = None;
+                self.scroll_accum = 0.0;
+            } else {
+                let held = self.pinch_started.map_or(Duration::ZERO, |started| {
+                    now.saturating_duration_since(started)
+                });
+                if !self.dragging && held >= self.drag_hold {
+                    self.dragging = true;
+                    outcome.pressed = true;
+                }
+            }
+        } else if pinch < self.pinch_press {
+            // Entry debounce: a single noisy sub-threshold frame must not start a pinch.
+            self.pinch_pending = self.pinch_pending.saturating_add(1);
+            if self.pinch_pending >= PINCH_DEBOUNCE_FRAMES {
                 self.pinching = true;
+                self.pinch_pending = 0;
                 self.pinch_started = Some(now);
                 self.dragging = false;
                 self.scroll_anchor = None;
                 self.scroll_accum = 0.0;
             }
-            let held = self.pinch_started.map_or(Duration::ZERO, |started| {
-                now.saturating_duration_since(started)
-            });
-            if !self.dragging && held >= self.drag_hold {
-                self.dragging = true;
-                outcome.pressed = true;
-            }
-        } else if self.pinching {
-            self.pinching = false;
-            let held = self.pinch_started.take().map_or(Duration::ZERO, |started| {
-                now.saturating_duration_since(started)
-            });
-            if self.dragging {
-                self.dragging = false;
-                outcome.released = true;
-            } else if held >= self.drag_hold {
-                // No frame landed between the hold threshold and the release; still honour the
-                // drag so a slow frame rate cannot turn a held pinch into a click.
-                outcome.pressed = true;
-                outcome.released = true;
-            } else if self.last_click.is_none_or(|previous| {
-                now.saturating_duration_since(previous) >= self.click_cooldown
-            }) {
-                self.last_click = Some(now);
-                outcome.clicked = true;
-            }
-            self.scroll_anchor = None;
-            self.scroll_accum = 0.0;
+        } else {
+            self.pinch_pending = 0;
         }
 
-        if !pinched && !self.dragging && self.stable == Gesture::Scrolling {
+        if !self.pinching && !self.dragging && self.stable == Gesture::Scrolling {
             // x is pinned to zero: the filter raises its cutoff with combined 2D speed, so a purely
             // horizontal sweep would otherwise catch y up and emit a false vertical tick.
             let (_, filtered_y) = self.scroll_filter.filter(0.0, scroll_mid.1, now);
@@ -222,6 +240,7 @@ impl GestureTracker {
         self.pending_frames = 0;
         self.pinching = false;
         self.pinch_started = None;
+        self.pinch_pending = 0;
         self.dragging = false;
         self.scroll_anchor = None;
         self.scroll_accum = 0.0;
@@ -377,8 +396,11 @@ impl MouseController {
         self
     }
 
-    pub fn with_pinch_distance(mut self, threshold: f32) -> Self {
-        self.gestures.pinch_threshold = threshold.max(0.0);
+    /// Sets the palm-normalized pinch hysteresis: a pinch starts below `press` and releases
+    /// above `release`.
+    pub fn with_pinch_thresholds(mut self, press: f32, release: f32) -> Self {
+        self.gestures.pinch_press = press.max(0.0);
+        self.gestures.pinch_release = release.max(self.gestures.pinch_press);
         self
     }
 
@@ -415,10 +437,11 @@ impl MouseController {
     /// rather than what was asked for.
     pub fn tuning(&self) -> String {
         format!(
-            "1-Euro min_cutoff {:.2} Hz | inset {:.0}% each edge | pinch < {:.3} | drag hold {} ms | scroll {:.1} px/tick",
+            "1-Euro min_cutoff {:.2} Hz | inset {:.0}% each edge | pinch < {:.2} / > {:.2} | drag hold {} ms | scroll {:.1} px/tick",
             self.filter.min_cutoff(),
             self.margin * 100.0,
-            self.gestures.pinch_threshold,
+            self.gestures.pinch_press,
+            self.gestures.pinch_release,
             self.gestures.drag_hold.as_millis(),
             self.gestures.scroll_sensitivity,
         )
@@ -631,17 +654,20 @@ mod tests {
     fn a_short_pinch_clicks_once_on_release() {
         let mut tracker = GestureTracker::new();
         let mut at = clock();
-        tracker.update(0.2, pointing(), MID, at(0));
-        tracker.update(0.2, pointing(), MID, at(33));
+        tracker.update(0.7, pointing(), MID, at(0));
+        tracker.update(0.7, pointing(), MID, at(33));
 
-        let down = tracker.update(0.01, pointing(), MID, at(60));
+        // Two consecutive frames below the press threshold confirm the pinch.
+        let first = tracker.update(0.2, pointing(), MID, at(50));
+        assert!(!first.clicked && !first.pressed && !first.dragging);
+        let down = tracker.update(0.2, pointing(), MID, at(66));
         assert!(!down.clicked && !down.pressed && !down.dragging);
 
-        let up = tracker.update(0.2, pointing(), MID, at(140));
+        let up = tracker.update(0.7, pointing(), MID, at(140));
         assert!(up.clicked, "release before the hold threshold is a click");
         assert!(!up.pressed && !up.released);
 
-        let after = tracker.update(0.2, pointing(), MID, at(160));
+        let after = tracker.update(0.7, pointing(), MID, at(160));
         assert!(!after.clicked, "the release edge fires exactly once");
     }
 
@@ -649,38 +675,131 @@ mod tests {
     fn a_sustained_pinch_presses_drags_and_releases() {
         let mut tracker = GestureTracker::new();
         let mut at = clock();
-        tracker.update(0.2, pointing(), MID, at(0));
-        tracker.update(0.2, pointing(), MID, at(33));
+        tracker.update(0.7, pointing(), MID, at(0));
+        tracker.update(0.7, pointing(), MID, at(33));
 
-        let down = tracker.update(0.01, pointing(), MID, at(50));
-        assert!(!down.pressed, "a fresh pinch is not a drag yet");
+        let first = tracker.update(0.01, pointing(), MID, at(50));
         assert!(
-            !down.move_cursor,
-            "the cursor holds while the pinch is pending"
+            first.move_cursor && !first.pressed,
+            "a single tight frame must not start a pinch"
+        );
+        let down = tracker.update(0.01, pointing(), MID, at(66));
+        assert!(
+            !down.move_cursor && !down.pressed,
+            "a fresh pinch holds the cursor and is not a drag yet"
         );
 
-        let press = tracker.update(0.01, pointing(), MID, at(270));
+        let press = tracker.update(0.01, pointing(), MID, at(286));
         assert!(press.pressed, "held 220 ms: press the left button");
         assert!(press.dragging && press.move_cursor);
 
-        let moving = tracker.update(0.01, pointing(), MID, at(300));
+        let moving = tracker.update(0.01, pointing(), MID, at(316));
         assert!(
             moving.move_cursor && !moving.pressed,
             "drag keeps moving, presses once"
         );
 
-        let up = tracker.update(0.2, pointing(), MID, at(350));
+        let up = tracker.update(0.7, pointing(), MID, at(366));
         assert!(up.released, "release ends the drag");
         assert!(!up.clicked, "a drag must not also click");
         assert!(!up.dragging);
     }
 
     #[test]
+    fn a_single_sub_threshold_frame_does_not_start_a_pinch() {
+        let mut tracker = GestureTracker::new();
+        let mut at = clock();
+        tracker.update(0.7, pointing(), MID, at(0));
+        tracker.update(0.7, pointing(), MID, at(33));
+
+        // One noisy frame below the press threshold: not enough to pinch.
+        let noise = tracker.update(0.20, pointing(), MID, at(50));
+        assert!(!noise.pressed && !noise.clicked && !noise.dragging);
+        assert!(noise.move_cursor, "the cursor keeps following the hand");
+
+        // The finger opens again: nothing was started, so no click on the way out.
+        let open = tracker.update(0.70, pointing(), MID, at(66));
+        assert!(!open.clicked && !open.pressed && !open.dragging);
+
+        // A second isolated tight frame is not a pinch either.
+        let noise2 = tracker.update(0.20, pointing(), MID, at(100));
+        assert!(!noise2.clicked);
+        let open2 = tracker.update(0.70, pointing(), MID, at(133));
+        assert!(!open2.clicked);
+    }
+
+    #[test]
+    fn pinch_hysteresis_holds_between_the_two_thresholds() {
+        let mut tracker = GestureTracker::new();
+        let mut at = clock();
+        tracker.update(0.7, pointing(), MID, at(0));
+        tracker.update(0.7, pointing(), MID, at(33));
+
+        // Two frames below the press threshold (0.35) start the pinch.
+        let first = tracker.update(0.30, pointing(), MID, at(50));
+        assert!(first.move_cursor);
+        let confirmed = tracker.update(0.30, pointing(), MID, at(66));
+        assert!(
+            !confirmed.move_cursor,
+            "the pinch is active after two frames"
+        );
+
+        // Drifting into the band between 0.35 and 0.45 keeps the pinch held.
+        let band = tracker.update(0.40, pointing(), MID, at(100));
+        assert!(
+            !band.move_cursor,
+            "still pinched inside the hysteresis band"
+        );
+        assert!(!band.pressed && !band.clicked);
+
+        // Above 0.45 it releases, producing a click for this short hold.
+        let released = tracker.update(0.46, pointing(), MID, at(140));
+        assert!(
+            released.clicked,
+            "crossing the release threshold ends the pinch"
+        );
+        assert!(!released.pressed && !released.released);
+
+        // Re-entering the band without dropping below 0.35 again does not re-pinch.
+        let band_again = tracker.update(0.40, pointing(), MID, at(200));
+        assert!(
+            band_again.move_cursor,
+            "0.40 is above the press threshold, so it does not start a new pinch"
+        );
+
+        // A single tight frame is debounced; the second confirms the new pinch.
+        let single = tracker.update(0.30, pointing(), MID, at(233));
+        assert!(single.move_cursor);
+        let second = tracker.update(0.30, pointing(), MID, at(266));
+        assert!(!second.move_cursor, "two tight frames start a new pinch");
+    }
+
+    #[test]
+    fn releasing_a_dragging_pinch_emits_the_button_release() {
+        let mut tracker = GestureTracker::new();
+        let mut at = clock();
+        tracker.update(0.7, pointing(), MID, at(0));
+        tracker.update(0.7, pointing(), MID, at(33));
+        tracker.update(0.30, pointing(), MID, at(50));
+        tracker.update(0.30, pointing(), MID, at(66));
+        let press = tracker.update(0.30, pointing(), MID, at(300));
+        assert!(press.pressed && press.dragging);
+
+        // Inside the hysteresis band the drag stays held and no release is emitted.
+        let held = tracker.update(0.40, pointing(), MID, at(333));
+        assert!(held.dragging && !held.released && !held.pressed);
+
+        let up = tracker.update(0.50, pointing(), MID, at(366));
+        assert!(up.released, "crossing the release threshold emits release");
+        assert!(!up.dragging && !up.clicked);
+    }
+
+    #[test]
     fn two_fingers_scroll_vertically_without_moving_the_cursor() {
         let mut tracker = GestureTracker::new();
         let mut at = clock();
-        tracker.update(0.2, scrolling(), (160.0, 100.0), at(0));
-        let settled = tracker.update(0.2, scrolling(), (160.0, 100.0), at(33));
+        tracker.update(0.7, scrolling(), (160.0, 100.0), at(0));
+        let settled = tracker.update(0.7, scrolling(), (160.0, 100.0), at(33));
         assert_eq!(settled.gesture, Gesture::Scrolling);
         assert!(!settled.move_cursor, "scrolling locks the cursor");
 
@@ -688,7 +807,7 @@ mod tests {
         let mut y = 100.0;
         for ms in [66, 100, 133, 166, 200, 233] {
             y -= 15.0;
-            let out = tracker.update(0.2, scrolling(), (160.0, y), at(ms));
+            let out = tracker.update(0.7, scrolling(), (160.0, y), at(ms));
             assert_eq!(out.gesture, Gesture::Scrolling);
             assert!(
                 !out.move_cursor,
@@ -704,7 +823,7 @@ mod tests {
         for _ in 0..20 {
             ms += 33;
             if tracker
-                .update(0.2, scrolling(), (160.0, y), at(ms))
+                .update(0.7, scrolling(), (160.0, y), at(ms))
                 .scroll_ticks
                 == 0
             {
@@ -715,7 +834,7 @@ mod tests {
         for _ in 0..2 {
             ms += 33;
             x += 20.0;
-            let out = tracker.update(0.2, scrolling(), (x, y), at(ms));
+            let out = tracker.update(0.7, scrolling(), (x, y), at(ms));
             assert_eq!(out.scroll_ticks, 0);
             assert!(!out.move_cursor);
         }
@@ -725,11 +844,11 @@ mod tests {
     fn one_frame_posture_flickers_do_not_change_the_mode() {
         let mut tracker = GestureTracker::new();
         let mut at = clock();
-        tracker.update(0.2, pointing(), MID, at(0));
-        let pointing_frame = tracker.update(0.2, pointing(), MID, at(33));
+        tracker.update(0.7, pointing(), MID, at(0));
+        let pointing_frame = tracker.update(0.7, pointing(), MID, at(33));
         assert_eq!(pointing_frame.gesture, Gesture::Pointing);
 
-        let flicker = tracker.update(0.2, scrolling(), (160.0, 100.0), at(66));
+        let flicker = tracker.update(0.7, scrolling(), (160.0, 100.0), at(66));
         assert_eq!(
             flicker.gesture,
             Gesture::Pointing,
@@ -737,12 +856,12 @@ mod tests {
         );
         assert_eq!(flicker.scroll_ticks, 0);
 
-        let back = tracker.update(0.2, pointing(), MID, at(100));
+        let back = tracker.update(0.7, pointing(), MID, at(100));
         assert_eq!(back.gesture, Gesture::Pointing);
 
         // Two consecutive scrolling frames are a real gesture.
-        tracker.update(0.2, scrolling(), (160.0, 100.0), at(133));
-        let committed = tracker.update(0.2, scrolling(), (160.0, 100.0), at(166));
+        tracker.update(0.7, scrolling(), (160.0, 100.0), at(133));
+        let committed = tracker.update(0.7, scrolling(), (160.0, 100.0), at(166));
         assert_eq!(committed.gesture, Gesture::Scrolling);
     }
 
@@ -750,12 +869,13 @@ mod tests {
     fn a_long_pinch_without_an_intermediate_frame_still_drags() {
         let mut tracker = GestureTracker::new();
         let mut at = clock();
-        tracker.update(0.2, pointing(), MID, at(0));
-        tracker.update(0.2, pointing(), MID, at(33));
+        tracker.update(0.7, pointing(), MID, at(0));
+        tracker.update(0.7, pointing(), MID, at(33));
         tracker.update(0.01, pointing(), MID, at(50));
+        tracker.update(0.01, pointing(), MID, at(66));
 
         // Release arrives after the hold threshold without a frame in between.
-        let up = tracker.update(0.2, pointing(), MID, at(400));
+        let up = tracker.update(0.7, pointing(), MID, at(400));
         assert!(up.pressed && up.released);
         assert!(!up.clicked);
     }
