@@ -546,11 +546,24 @@ impl MouseController {
         self.spikes.reset();
         let was_dragging = self.gestures.dragging;
         self.gestures.reset();
-        if was_dragging && !self.dry_run {
+        if needs_release(was_dragging, self.dry_run) {
             self.button(Direction::Release);
         }
         self.last_position = None;
     }
+}
+
+impl Drop for MouseController {
+    fn drop(&mut self) {
+        // Safety net: an early return or unwind must not strand a held drag button.
+        self.reset();
+    }
+}
+
+/// Whether tearing down tracking must inject a left-button release: only when a drag is holding
+/// the button and the controller is actually driving the OS.
+fn needs_release(was_dragging: bool, dry_run: bool) -> bool {
+    was_dragging && !dry_run
 }
 
 #[cfg(test)]
@@ -917,6 +930,29 @@ mod tests {
             !third.move_cursor,
             "three non-pointing frames freeze the cursor"
         );
+    }
+
+    #[test]
+    fn resetting_a_drag_releases_the_held_button() {
+        // The pause/quit/lost-hand path resets the controller; only a real drag with a live
+        // controller needs the injected release, and a dry run must never touch the OS.
+        assert!(needs_release(true, false));
+        assert!(!needs_release(true, true));
+        assert!(!needs_release(false, false));
+
+        let mut tracker = GestureTracker::new();
+        let mut at = clock();
+        tracker.update(0.7, pointing(), MID, at(0));
+        tracker.update(0.7, pointing(), MID, at(33));
+        tracker.update(0.3, pointing(), MID, at(50));
+        tracker.update(0.3, pointing(), MID, at(66));
+        let press = tracker.update(0.3, pointing(), MID, at(300));
+        assert!(press.pressed && tracker.dragging);
+
+        tracker.reset();
+        assert!(!tracker.dragging, "reset clears the held button state");
+        let after = tracker.update(0.7, pointing(), MID, at(333));
+        assert!(!after.dragging && !after.released && !after.pressed);
     }
 
     #[test]

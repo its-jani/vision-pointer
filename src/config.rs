@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Default global shortcut that toggles pause/resume.
+pub const DEFAULT_HOTKEY: &str = "Ctrl+Alt+P";
+
 /// Runtime tuning, one field per knob that used to be a constant.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -36,6 +39,10 @@ pub struct Config {
     pub idle_timeout_secs: u64,
     /// Mirror the horizontal axis so the cursor follows the hand like a touch screen.
     pub invert_x: bool,
+    /// Start with pointer tracking paused; resume from the tray or the hotkey.
+    pub start_paused: bool,
+    /// Global shortcut that toggles pause/resume, e.g. `Ctrl+Alt+P`.
+    pub toggle_hotkey: String,
 }
 
 impl Default for Config {
@@ -52,6 +59,8 @@ impl Default for Config {
             beta: 0.015,
             idle_timeout_secs: 3,
             invert_x: true,
+            start_paused: false,
+            toggle_hotkey: DEFAULT_HOTKEY.to_string(),
         }
     }
 }
@@ -67,6 +76,10 @@ impl Config {
         self.scroll_sensitivity = self.scroll_sensitivity.max(0.001);
         self.min_cutoff = self.min_cutoff.max(0.0);
         self.beta = self.beta.max(0.0);
+        self.toggle_hotkey = self.toggle_hotkey.trim().to_string();
+        if self.toggle_hotkey.is_empty() {
+            self.toggle_hotkey = DEFAULT_HOTKEY.to_string();
+        }
     }
 }
 
@@ -82,10 +95,15 @@ pub fn default_path() -> PathBuf {
         .join("config.toml")
 }
 
+/// Path the daemon reads and writes: an explicit `--config` path, or [`default_path`].
+pub fn resolve_path(path: Option<&Path>) -> PathBuf {
+    path.map_or_else(default_path, Path::to_path_buf)
+}
+
 /// Reads `path`, or the platform default when `path` is `None`. A missing file is created from
 /// [`default_toml`]; unusable files are reported with their path and fail the run.
 pub fn load(path: Option<&Path>) -> Result<Config> {
-    let path = path.map_or_else(default_path, Path::to_path_buf);
+    let path = resolve_path(path);
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(why) if why.kind() == std::io::ErrorKind::NotFound => {
@@ -161,6 +179,12 @@ idle_timeout_secs = {idle_timeout_secs}
 
 # Mirror the horizontal axis so the cursor follows the hand like a touch screen.
 invert_x = {invert_x}
+
+# Start paused; resume from the tray menu or the global hotkey.
+start_paused = {start_paused}
+
+# Global shortcut that toggles pause/resume.
+toggle_hotkey = "{toggle_hotkey}"
 "#,
         camera_index = defaults.camera_index,
         active_margin = defaults.active_margin,
@@ -173,6 +197,8 @@ invert_x = {invert_x}
         beta = defaults.beta,
         idle_timeout_secs = defaults.idle_timeout_secs,
         invert_x = defaults.invert_x,
+        start_paused = defaults.start_paused,
+        toggle_hotkey = defaults.toggle_hotkey,
     )
 }
 
@@ -198,6 +224,8 @@ mod tests {
         assert_eq!(config.beta, 0.015);
         assert_eq!(config.idle_timeout_secs, 3);
         assert!(config.invert_x);
+        assert!(!config.start_paused);
+        assert_eq!(config.toggle_hotkey, DEFAULT_HOTKEY);
     }
 
     #[test]
@@ -258,6 +286,16 @@ mod tests {
         assert_eq!(config.scroll_sensitivity, 0.001);
         assert_eq!(config.min_cutoff, 0.0);
         assert_eq!(config.beta, 0.0);
+    }
+
+    #[test]
+    fn blank_hotkey_falls_back_to_the_default() {
+        let mut config = Config {
+            toggle_hotkey: "   ".to_string(),
+            ..Config::default()
+        };
+        config.sanitize();
+        assert_eq!(config.toggle_hotkey, DEFAULT_HOTKEY);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 mod camera;
 mod config;
 mod controller;
+mod daemon;
 mod filter;
 mod hands;
 mod model;
@@ -14,6 +15,7 @@ use controller::{Gesture, MouseController};
 use hands::{Hand, HandPipeline, Posture, PostureTracker, Timings};
 use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Resolution the vision models run at; the camera downsamples its native stream into this.
@@ -28,6 +30,8 @@ const FPS_WINDOW: u32 = 30;
 /// Sleep between processed frames in idle mode, capping inference throughput to ~10 FPS.
 /// The camera pump still delivers frames; only the consumer slows down.
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Sleep between polls while tracking is paused; no frames are captured or inferred.
+const PAUSED_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -96,6 +100,14 @@ struct Flags {
     #[arg(long = "dry-run", global = true)]
     dry_run: bool,
 
+    /// Run pointer control as a background daemon with tray icon and global hotkey
+    #[arg(long, global = true)]
+    daemon: bool,
+
+    /// Keep the console attached in daemon mode (also selects `run` when no command is given)
+    #[arg(long, global = true)]
+    foreground: bool,
+
     /// Re-download models that are already present (fetch-models only)
     #[arg(long, global = true)]
     force: bool,
@@ -103,6 +115,10 @@ struct Flags {
     /// Resolved configuration: file values with CLI overrides applied.
     #[arg(skip)]
     config: config::Config,
+
+    /// Resolved configuration file path, for the tray's "Open Config File" item.
+    #[arg(skip)]
+    config_file: PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Subcommand)]
@@ -122,7 +138,8 @@ enum Command {
 impl Flags {
     /// Loads the config file, applies CLI overrides on top, then clamps to usable bounds.
     fn resolve(mut self) -> Result<Self> {
-        let mut loaded = config::load(self.config_path.as_deref())?;
+        let config_file = config::resolve_path(self.config_path.as_deref());
+        let mut loaded = config::load(Some(&config_file))?;
         if let Some(camera) = self.camera {
             loaded.camera_index = camera;
         }
@@ -140,13 +157,29 @@ impl Flags {
         }
         loaded.sanitize();
         self.config = loaded;
+        self.config_file = config_file;
         Ok(self)
     }
 }
 
 fn main() -> Result<()> {
-    let flags = Flags::parse().resolve()?;
-    match flags.command.unwrap_or(Command::Bench) {
+    let flags = Flags::parse();
+    let command = flags
+        .command
+        .unwrap_or(if flags.daemon || flags.foreground {
+            Command::Run
+        } else {
+            Command::Bench
+        });
+    let flags = flags.resolve()?;
+    if command == Command::Run {
+        // Validate before detaching the console so a bad hotkey still reports its error visibly.
+        daemon::parse_hotkey(&flags.config.toggle_hotkey)?;
+        if flags.daemon && !flags.foreground {
+            detach_console();
+        }
+    }
+    match command {
         Command::Bench => bench(&flags),
         Command::Hands => hands(&flags),
         Command::Run => run(&flags),
@@ -154,6 +187,34 @@ fn main() -> Result<()> {
         Command::Describe => describe(),
     }
 }
+
+/// Detaches the Windows console for background daemon mode. Standard streams are pointed at NUL
+/// first so prints cannot hit a console handle that `FreeConsole` has just closed.
+#[cfg(target_os = "windows")]
+fn detach_console() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Console::{
+        FreeConsole, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+    };
+    if let Ok(nul) = std::fs::OpenOptions::new().write(true).open("NUL") {
+        let handle = nul.as_raw_handle() as HANDLE;
+        // SAFETY: the handle stays open because the File is leaked below; the calls only update
+        // this process's standard-handle table.
+        unsafe {
+            SetStdHandle(STD_OUTPUT_HANDLE, handle);
+            SetStdHandle(STD_ERROR_HANDLE, handle);
+        }
+        std::mem::forget(nul);
+    }
+    // SAFETY: detaches only this process from its console; no pointers involved.
+    unsafe {
+        FreeConsole();
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn detach_console() {}
 
 fn open_camera(config: &config::Config, header: &str) -> Result<CameraCapture> {
     println!("============================================================");
@@ -328,6 +389,12 @@ fn hands(flags: &Flags) -> Result<()> {
 
 /// Phase 3: point the OS cursor with the index fingertip and click on a pinch.
 fn run(flags: &Flags) -> Result<()> {
+    let control = Arc::new(daemon::Control::new(flags.config.start_paused));
+    daemon::spawn(
+        Arc::clone(&control),
+        flags.config_file.clone(),
+        &flags.config.toggle_hotkey,
+    )?;
     let environment = model::init_environment()?;
     let mut pipeline = HandPipeline::new(&environment)?
         .with_max_hands(flags.max_hands)?
@@ -350,13 +417,14 @@ fn run(flags: &Flags) -> Result<()> {
     let idle_timeout = Duration::from_secs(flags.config.idle_timeout_secs);
     let (display_w, display_h) = pointer.display_size();
     println!(
-        "\nPointer ready: frame {width}x{height} on a {display_w}x{display_h} display | {}{}\nCtrl-C stops.\n",
+        "\nPointer ready: frame {width}x{height} on a {display_w}x{display_h} display | {}{}\nPause/resume: {} or the tray menu.\nCtrl-C stops.\n",
         pointer.tuning(),
         if flags.dry_run {
             " | dry run: the real cursor stays put"
         } else {
             ""
-        }
+        },
+        flags.config.toggle_hotkey
     );
 
     let started = Instant::now();
@@ -369,6 +437,7 @@ fn run(flags: &Flags) -> Result<()> {
     // --- Adaptive power-saving state machine ---
     let mut last_hand_seen = Instant::now();
     let mut idle = false;
+    let mut was_paused = false;
     // Remembers each finger's classification across frames so ratio jitter in the hysteresis
     // band does not flip the posture every frame.
     let mut posture_tracker = PostureTracker::new();
@@ -377,9 +446,35 @@ fn run(flags: &Flags) -> Result<()> {
         if flags.frames > 0 && captured >= flags.frames {
             break;
         }
+        if control.is_quit_requested() {
+            break;
+        }
+        if control.is_paused() {
+            if !was_paused {
+                // Safety: pausing must release a held drag button and stop feeding stale hands.
+                pointer.reset();
+                posture_tracker.reset();
+                control.set_active(false);
+                was_paused = true;
+                println!(
+                    "[paused] tracking paused - resume with {} or the tray menu",
+                    flags.config.toggle_hotkey
+                );
+            }
+            std::thread::sleep(PAUSED_POLL_INTERVAL);
+            continue;
+        }
+        if was_paused {
+            was_paused = false;
+            last_hand_seen = Instant::now();
+            window = Instant::now();
+            frames_in_window = 0;
+            println!("[active] tracking resumed");
+        }
         let frame = camera.capture_frame()?;
         let infer_started = Instant::now();
         let hands = pipeline.detect(frame, width, height)?;
+        control.set_active(!hands.is_empty());
         let elapsed = infer_started.elapsed().as_secs_f64() * 1000.0;
         captured += 1;
         frames_in_window += 1;
@@ -475,6 +570,9 @@ fn run(flags: &Flags) -> Result<()> {
             std::thread::sleep(IDLE_POLL_INTERVAL);
         }
     }
+
+    // Release any held drag button and clear tracking state before printing the summary.
+    pointer.reset();
 
     let elapsed = started.elapsed().as_secs_f64();
     println!("\n------------------------------------------------------------");
