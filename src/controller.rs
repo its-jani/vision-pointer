@@ -40,6 +40,9 @@ pub const SCROLL_SENSITIVITY: f64 = 15.0;
 /// Consecutive frames a posture must persist before it changes the gesture mode. This is what
 /// keeps a one-frame landmark flicker from toggling scrolling or dropping a drag.
 const MODE_DEBOUNCE_FRAMES: u8 = 2;
+/// Consecutive non-pointing frames required before an active pointing gesture lets go and the
+/// cursor freezes; shorter posture flickers keep following the hand.
+const POINTING_RELEASE_FRAMES: u8 = 3;
 /// Largest fingertip step, in normalized frame units, trusted within one frame. A bigger jump is
 /// held back until the following frame confirms it did not snap back.
 const SPIKE_THRESHOLD: f32 = 0.25;
@@ -154,7 +157,14 @@ impl GestureTracker {
                 self.pending = raw;
                 self.pending_frames = 1;
             }
-            if self.pending_frames >= MODE_DEBOUNCE_FRAMES {
+            // Leaving an active pointing gesture needs three consecutive non-pointing frames;
+            // entering any mode still takes the usual two.
+            let needed = if self.stable == Gesture::Pointing {
+                POINTING_RELEASE_FRAMES
+            } else {
+                MODE_DEBOUNCE_FRAMES
+            };
+            if self.pending_frames >= needed {
                 self.stable = raw;
                 self.pending_frames = 0;
             }
@@ -859,10 +869,54 @@ mod tests {
         let back = tracker.update(0.7, pointing(), MID, at(100));
         assert_eq!(back.gesture, Gesture::Pointing);
 
-        // Two consecutive scrolling frames are a real gesture.
-        tracker.update(0.7, scrolling(), (160.0, 100.0), at(133));
-        let committed = tracker.update(0.7, scrolling(), (160.0, 100.0), at(166));
+        // Two consecutive scrolling frames are still inside the pointing hold...
+        let first = tracker.update(0.7, scrolling(), (160.0, 100.0), at(133));
+        let second = tracker.update(0.7, scrolling(), (160.0, 100.0), at(166));
+        assert_eq!(first.gesture, Gesture::Pointing);
+        assert_eq!(second.gesture, Gesture::Pointing);
+        // ...and the third consecutive non-pointing frame commits the scrolling mode.
+        let committed = tracker.update(0.7, scrolling(), (160.0, 100.0), at(200));
         assert_eq!(committed.gesture, Gesture::Scrolling);
+    }
+
+    #[test]
+    fn noisy_one_or_two_frame_flickers_do_not_interrupt_pointing() {
+        let mut tracker = GestureTracker::new();
+        let mut at = clock();
+        tracker.update(0.7, pointing(), MID, at(0));
+        let active = tracker.update(0.7, pointing(), MID, at(33));
+        assert_eq!(active.gesture, Gesture::Pointing);
+        assert!(active.move_cursor);
+
+        // A single non-pointing frame keeps pointing active and the cursor moving.
+        let one = tracker.update(0.7, Posture::default(), MID, at(66));
+        assert_eq!(one.gesture, Gesture::Pointing);
+        assert!(
+            one.move_cursor,
+            "a 1-frame flicker must not freeze the cursor"
+        );
+
+        // Back to pointing resets the pending count.
+        let back = tracker.update(0.7, pointing(), MID, at(100));
+        assert_eq!(back.gesture, Gesture::Pointing);
+
+        // Two consecutive non-pointing frames are still tolerated.
+        let first = tracker.update(0.7, Posture::default(), MID, at(133));
+        let second = tracker.update(0.7, Posture::default(), MID, at(166));
+        assert_eq!(first.gesture, Gesture::Pointing);
+        assert_eq!(second.gesture, Gesture::Pointing);
+        assert!(
+            second.move_cursor,
+            "a 2-frame flicker must not freeze the cursor"
+        );
+
+        // The third consecutive non-pointing frame lets go and freezes the cursor.
+        let third = tracker.update(0.7, Posture::default(), MID, at(200));
+        assert_eq!(third.gesture, Gesture::Idle);
+        assert!(
+            !third.move_cursor,
+            "three non-pointing frames freeze the cursor"
+        );
     }
 
     #[test]

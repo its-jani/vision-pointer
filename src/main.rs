@@ -11,7 +11,7 @@ use anyhow::Result;
 use camera::CameraCapture;
 use clap::{Parser, Subcommand};
 use controller::{Gesture, MouseController};
-use hands::{Hand, HandPipeline, Posture, Timings};
+use hands::{Hand, HandPipeline, Posture, PostureTracker, Timings};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -369,6 +369,9 @@ fn run(flags: &Flags) -> Result<()> {
     // --- Adaptive power-saving state machine ---
     let mut last_hand_seen = Instant::now();
     let mut idle = false;
+    // Remembers each finger's classification across frames so ratio jitter in the hysteresis
+    // band does not flip the posture every frame.
+    let mut posture_tracker = PostureTracker::new();
 
     loop {
         if flags.frames > 0 && captured >= flags.frames {
@@ -396,6 +399,7 @@ fn run(flags: &Flags) -> Result<()> {
                     );
                 }
                 pointer.reset();
+                posture_tracker.reset();
                 PointerReport {
                     frame: captured,
                     hand: None,
@@ -425,7 +429,7 @@ fn run(flags: &Flags) -> Result<()> {
                 // A pinch curls the index finger, so it is scored on every tracked frame rather
                 // than only while pointing. The same frame also decides whether this pinch is a
                 // click, a drag, or whether two fingers are scrolling instead.
-                let posture = hand.posture();
+                let posture = posture_tracker.update(&hand);
                 let outcome =
                     pointer.update_gesture(pinch, posture, hand.scroll_midpoint(), Instant::now());
                 clicks += u32::from(outcome.clicked);

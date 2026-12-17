@@ -993,16 +993,31 @@ impl Hand {
         (gap / palm.max(MIN_PALM_LENGTH)) as f32
     }
 
+    /// Tip-to-base over PIP-to-base length ratio for one finger. Above
+    /// [`FINGER_EXTENDED_RATIO`] the finger is straight, below [`FINGER_FOLDED_RATIO`] it is
+    /// curled; the band between them is the hysteresis margin.
+    fn finger_ratio(&self, base: usize, pipe: usize, tip: usize) -> f64 {
+        self.distance(base, tip) / self.distance(base, pipe).max(1e-6)
+    }
+
+    /// All four finger ratios for one frame, used by [`PostureTracker`].
+    fn finger_ratios(&self) -> FingerRatios {
+        FingerRatios {
+            index: self.finger_ratio(INDEX_FINGER_BASE, INDEX_FINGER_PIPE, INDEX_FINGER_TIP),
+            middle: self.finger_ratio(MIDDLE_FINGER_BASE, MIDDLE_FINGER_PIPE, MIDDLE_FINGER_TIP),
+            ring: self.finger_ratio(RING_FINGER_BASE, RING_FINGER_PIPE, RING_FINGER_TIP),
+            pinky: self.finger_ratio(PINKY_BASE, PINKY_PIPE, PINKY_TIP),
+        }
+    }
+
     /// True when a finger is straight, judged from its own proportions so the answer does not
     /// depend on how far the hand is from the camera.
     fn finger_extended(&self, base: usize, pipe: usize, tip: usize) -> bool {
-        let ratio = self.distance(base, tip) / self.distance(base, pipe).max(1e-6);
-        ratio > FINGER_EXTENDED_RATIO
+        self.finger_ratio(base, pipe, tip) > FINGER_EXTENDED_RATIO
     }
 
     fn finger_folded(&self, base: usize, pipe: usize, tip: usize) -> bool {
-        let ratio = self.distance(base, tip) / self.distance(base, pipe).max(1e-6);
-        ratio < FINGER_FOLDED_RATIO
+        self.finger_ratio(base, pipe, tip) < FINGER_FOLDED_RATIO
     }
 
     /// Flat distance between two keypoints, in frame pixels.
@@ -1041,12 +1056,84 @@ fn landmark_distance(a: Landmark, b: Landmark) -> f64 {
     (dx * dx + dy * dy).sqrt()
 }
 
+/// Per-frame finger extension ratios (tip-to-base over PIP-to-base).
+#[derive(Copy, Clone, Debug, Default)]
+struct FingerRatios {
+    index: f64,
+    middle: f64,
+    ring: f64,
+    pinky: f64,
+}
+
+/// Classifies fingers into a [`Posture`], keeping the previous state inside the ratio margin.
+///
+/// The stateless thresholds only say whether a ratio is currently above the extension line or
+/// below the fold line. A ratio hovering near either line flips every frame, so once classified
+/// a finger only changes state after crossing the *opposite* threshold: extended holds until it
+/// falls below [`FINGER_FOLDED_RATIO`], folded holds until it rises above
+/// [`FINGER_EXTENDED_RATIO`]. That margin absorbs wrist-rotation and curl jitter.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct PostureTracker {
+    posture: Posture,
+    started: bool,
+}
+
+impl PostureTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Forgets the previous classification, for the frame after tracking drops out.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Classifies one frame. The first frame uses the stateless thresholds; later frames keep
+    /// the previous state while the ratios stay inside the hysteresis band.
+    pub fn update(&mut self, hand: &Hand) -> Posture {
+        let next = if self.started {
+            let ratios = hand.finger_ratios();
+            let previous = self.posture;
+            Posture {
+                index_extended: hold_high(ratios.index, previous.index_extended),
+                middle_extended: hold_high(ratios.middle, previous.middle_extended),
+                middle_folded: hold_low(ratios.middle, previous.middle_folded),
+                ring_folded: hold_low(ratios.ring, previous.ring_folded),
+                pinky_folded: hold_low(ratios.pinky, previous.pinky_folded),
+            }
+        } else {
+            hand.posture()
+        };
+        self.posture = next;
+        self.started = true;
+        next
+    }
+}
+
+/// Hysteresis for "extended": enters above the extended line, leaves below the folded line.
+fn hold_high(ratio: f64, was_extended: bool) -> bool {
+    if was_extended {
+        ratio > FINGER_FOLDED_RATIO
+    } else {
+        ratio > FINGER_EXTENDED_RATIO
+    }
+}
+
+/// Hysteresis for "folded": enters below the folded line, leaves above the extended line.
+fn hold_low(ratio: f64, was_folded: bool) -> bool {
+    if was_folded {
+        ratio < FINGER_EXTENDED_RATIO
+    } else {
+        ratio < FINGER_FOLDED_RATIO
+    }
+}
+
 /// Which fingers are straight and which are curled, from the 21 screen keypoints.
 ///
 /// Judged on per-finger proportions rather than absolute positions, so it survives the hand
 /// moving toward or away from the camera. Fingers inside the hysteresis band between
-/// [`FINGER_EXTENDED_RATIO`] and [`FINGER_FOLDED_RATIO`] count as neither, which keeps a
-/// half-curled finger from toggling the pointing state every frame.
+/// [`FINGER_EXTENDED_RATIO`] and [`FINGER_FOLDED_RATIO`] count as neither here; [`PostureTracker`]
+/// adds the temporal memory that keeps them from toggling every frame.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Posture {
     pub index_extended: bool,
@@ -1312,6 +1399,37 @@ mod tests {
                 .scrolling(),
             "a raised ring finger cancels scrolling"
         );
+    }
+
+    #[test]
+    fn posture_hysteresis_holds_finger_state_inside_the_ratio_band() {
+        let mut hand = synthetic_hand(true, false, false, false);
+        let mut tracker = PostureTracker::new();
+        assert!(tracker.update(&hand).index_extended);
+
+        // Ratio 1.3 sits inside the 1.15..1.4 band: the stateless classifier drops it, but the
+        // tracker holds the previous extended state.
+        hand.landmarks[INDEX_FINGER_TIP].y = 137.0;
+        assert!(!hand.posture().index_extended);
+        assert!(
+            tracker.update(&hand).index_extended,
+            "band keeps the extended state"
+        );
+
+        // Dropping below the folded threshold finally releases it.
+        hand.landmarks[INDEX_FINGER_TIP].y = 139.5; // ratio 1.05
+        assert!(!tracker.update(&hand).index_extended);
+
+        // Rising back into the band does not re-extend until above 1.4.
+        hand.landmarks[INDEX_FINGER_TIP].y = 137.0; // ratio 1.3
+        assert!(!tracker.update(&hand).index_extended);
+        hand.landmarks[INDEX_FINGER_TIP].y = 135.0; // ratio 1.5
+        assert!(tracker.update(&hand).index_extended);
+
+        // A reset forgets the previous state, so the next frame is classified statelessly.
+        tracker.reset();
+        hand.landmarks[INDEX_FINGER_TIP].y = 137.0;
+        assert!(!tracker.update(&hand).index_extended);
     }
 
     #[test]
