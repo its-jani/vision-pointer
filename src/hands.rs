@@ -39,6 +39,13 @@ pub const PALM_TOP_K: usize = 5000;
 pub const HAND_PRESENCE_THRESHOLD: f64 = 0.5;
 /// Per-anchor predictor width of the palm regressor: 4 box deltas + 7 landmarks x 2.
 const PALM_PREDICTOR_CHANNELS: usize = 18;
+/// Landmark presence score the previous frame needs before the next ROI is derived from its
+/// landmarks instead of re-running the palm detector.
+const TRACKING_CONFIDENCE: f64 = 0.70;
+/// Tracked frames between periodic palm-detector refreshes, so ROI drift cannot accumulate.
+const TRACKING_REFRESH_FRAMES: u32 = 30;
+/// Consecutive frames without a hand that still report the last tracked one before it is lost.
+const HAND_LOSS_GRACE_FRAMES: u8 = 3;
 
 // ROI recipes copied from mp_handpose.py; the vectors are fractions of the box size.
 const PALM_BOX_PRE_SHIFT: (f64, f64) = (0.0, 0.0);
@@ -55,6 +62,8 @@ const HAND_LANDMARK_COUNT: usize = 21;
 
 // Hand landmark indices, following the MediaPipe topology the model is trained on. Index 0 is the
 // wrist; it anchors every other point but nothing here has to name it.
+const THUMB_CMC: usize = 1;
+const THUMB_MCP: usize = 2;
 const THUMB_TIP: usize = 4;
 const INDEX_FINGER_BASE: usize = 5;
 const INDEX_FINGER_PIPE: usize = 6;
@@ -255,6 +264,39 @@ struct HandPlan {
     side: usize,
 }
 
+/// The most recent hand a frame resolved, reused to place the next frame's stage-2 crop.
+#[derive(Copy, Clone, Debug)]
+struct Tracked {
+    hand: Hand,
+    /// Frames since the last full palm-detector run; reaching the refresh limit forces one.
+    frames_since_palm: u32,
+}
+
+impl Tracked {
+    /// True while the previous landmarks are trusted enough to skip the palm detector.
+    fn reusable(&self) -> bool {
+        self.hand.score >= TRACKING_CONFIDENCE && self.frames_since_palm < TRACKING_REFRESH_FRAMES
+    }
+}
+
+/// Counts consecutive misses so a brief detection dropout does not reset the pointer filter.
+#[derive(Copy, Clone, Debug, Default)]
+struct HandLoss {
+    missed: u8,
+}
+
+impl HandLoss {
+    fn seen(&mut self) {
+        self.missed = 0;
+    }
+
+    /// Records one missed frame; true while the loss grace period has not expired yet.
+    fn miss(&mut self) -> bool {
+        self.missed = self.missed.saturating_add(1);
+        self.missed <= HAND_LOSS_GRACE_FRAMES
+    }
+}
+
 /// Runs both MediaPipe stages over the camera frames.
 pub struct HandPipeline {
     palm: Stage,
@@ -269,6 +311,8 @@ pub struct HandPipeline {
     max_hands: usize,
     hand_threshold: f64,
     timings: Timings,
+    tracked: Option<Tracked>,
+    loss: HandLoss,
 }
 
 impl HandPipeline {
@@ -293,6 +337,8 @@ impl HandPipeline {
             max_hands: 1,
             hand_threshold: HAND_PRESENCE_THRESHOLD,
             timings: Timings::default(),
+            tracked: None,
+            loss: HandLoss::default(),
         })
     }
 
@@ -316,6 +362,11 @@ impl HandPipeline {
     }
 
     /// Detects hands in an RGB8 frame of `width x height`.
+    ///
+    /// While a confident hand is tracked (with a single hand asked for), its previous landmarks
+    /// place the next stage-2 crop, so the palm detector only runs on acquisition, on low
+    /// confidence, and on the periodic drift refresh. Missed frames coast on the last hand for
+    /// [`HAND_LOSS_GRACE_FRAMES`] frames before tracking is declared lost.
     pub fn detect(&mut self, image_buffer: &[u8], width: u32, height: u32) -> Result<Vec<Hand>> {
         let frame_w = width as usize;
         let frame_h = height as usize;
@@ -330,6 +381,23 @@ impl HandPipeline {
             );
         };
 
+        if self.max_hands == 1
+            && let Some(tracked) = self.tracked
+            && tracked.reusable()
+        {
+            let plan = plan_hand_roi(
+                &candidate_from_hand(&tracked.hand),
+                frame_w,
+                frame_h,
+                self.hand.size,
+            );
+            self.timings.palm_ms = 0.0;
+            let hand_started = std::time::Instant::now();
+            let hand = self.resolve_hand(frame, &plan)?;
+            self.timings.hand_ms = hand_started.elapsed().as_secs_f64() * 1000.0;
+            return Ok(self.finish_tracked(hand));
+        }
+
         let palm_started = std::time::Instant::now();
         let plans = self.plan_hands(frame)?;
         self.timings.palm_ms = palm_started.elapsed().as_secs_f64() * 1000.0;
@@ -342,7 +410,55 @@ impl HandPipeline {
             }
         }
         self.timings.hand_ms = hand_started.elapsed().as_secs_f64() * 1000.0;
+        if hands.is_empty() {
+            return Ok(self.coast());
+        }
+        self.loss.seen();
+        if let Some(best) = hands
+            .iter()
+            .copied()
+            .max_by(|a, b| a.score.total_cmp(&b.score))
+        {
+            self.tracked = Some(Tracked {
+                hand: best,
+                frames_since_palm: 0,
+            });
+        }
         Ok(hands)
+    }
+
+    /// Applies one reused-ROI result to the tracker and returns the hand to report.
+    fn finish_tracked(&mut self, hand: Option<Hand>) -> Vec<Hand> {
+        let Some(hand) = hand else {
+            return self.coast();
+        };
+        self.loss.seen();
+        let frames = self
+            .tracked
+            .map_or(0, |tracked| tracked.frames_since_palm.saturating_add(1));
+        // A low-confidence hand is still reported, but forces a palm refresh next frame.
+        let frames_since_palm = if hand.score >= TRACKING_CONFIDENCE {
+            frames
+        } else {
+            TRACKING_REFRESH_FRAMES
+        };
+        self.tracked = Some(Tracked {
+            hand,
+            frames_since_palm,
+        });
+        vec![hand]
+    }
+
+    /// Reports the last tracked hand while the grace period holds, then forgets it.
+    fn coast(&mut self) -> Vec<Hand> {
+        let Some(tracked) = self.tracked else {
+            return Vec::new();
+        };
+        if self.loss.miss() {
+            return vec![tracked.hand];
+        }
+        self.tracked = None;
+        Vec::new()
     }
 
     /// Stage 1 plus the ROI maths: one palm inference, then a crop plan per surviving detection.
@@ -597,6 +713,37 @@ fn plan_hand_roi(candidate: &Candidate, frame_w: usize, frame_h: usize, side: us
         pixel_scale: (crop2_w.max(crop2_h) as f64) / side as f64,
         bias: (bias.0 as f64, bias.1 as f64),
         side,
+    }
+}
+
+/// Builds a palm candidate from a tracked hand's 21 landmarks so stage 2 can run without stage 1.
+///
+/// The seven points mirror the palm detector's own keypoints: wrist at index 0 and middle-finger
+/// MCP at index 2 (the rotation pair), the other MCPs, and the thumb's base joints. Their bounds
+/// are all [`plan_hand_roi`] needs to place the rotated landmark crop.
+fn candidate_from_hand(hand: &Hand) -> Candidate {
+    let points = [
+        hand.landmarks[0],                  // wrist, palm landmark 0
+        hand.landmarks[INDEX_FINGER_BASE],  // index MCP
+        hand.landmarks[MIDDLE_FINGER_BASE], // middle MCP, palm landmark 2
+        hand.landmarks[RING_FINGER_BASE],
+        hand.landmarks[PINKY_BASE],
+        hand.landmarks[THUMB_CMC],
+        hand.landmarks[THUMB_MCP],
+    ];
+    let landmarks = points.map(|point| (point.x, point.y));
+    let bbox = roi::bounding_box(&landmarks)
+        .map(|rect| Corners {
+            x0: rect.x,
+            y0: rect.y,
+            x1: rect.x + rect.w,
+            y1: rect.y + rect.h,
+        })
+        .unwrap_or_default();
+    Candidate {
+        bbox,
+        score: hand.score,
+        landmarks,
     }
 }
 
@@ -1069,6 +1216,16 @@ mod tests {
             y: 190.0,
             z: 0.0,
         };
+        landmarks[THUMB_CMC] = Landmark {
+            x: 145.0,
+            y: 175.0,
+            z: 0.0,
+        };
+        landmarks[THUMB_MCP] = Landmark {
+            x: 140.0,
+            y: 170.0,
+            z: 0.0,
+        };
         let bases: [(f64, f64); 4] = [
             (150.0, 150.0),
             (165.0, 150.0),
@@ -1177,6 +1334,96 @@ mod tests {
             (pinch - 0.1).abs() < 1e-6,
             "32 px apart on a 320-wide frame = 0.1, got {pinch}"
         );
+    }
+
+    #[test]
+    fn a_tracked_hand_rebuilds_the_palm_candidate_from_its_landmarks() {
+        let hand = synthetic_hand(true, false, false, false);
+        let candidate = candidate_from_hand(&hand);
+        assert_eq!(
+            candidate.landmarks[INDEX_OF_PALM_BASE],
+            (hand.landmarks[0].x, hand.landmarks[0].y),
+            "palm landmark 0 is the wrist"
+        );
+        assert_eq!(
+            candidate.landmarks[INDEX_OF_MIDDLE_FINGER_BASE],
+            (
+                hand.landmarks[MIDDLE_FINGER_BASE].x,
+                hand.landmarks[MIDDLE_FINGER_BASE].y
+            ),
+            "palm landmark 2 is the middle-finger MCP that sets the rotation"
+        );
+        for (x, y) in candidate.landmarks {
+            assert!(
+                x >= candidate.bbox.x0
+                    && x <= candidate.bbox.x1
+                    && y >= candidate.bbox.y0
+                    && y <= candidate.bbox.y1,
+                "({x}, {y}) outside {:?}",
+                candidate.bbox
+            );
+        }
+    }
+
+    #[test]
+    fn a_candidate_rebuilt_from_landmarks_places_the_crop_on_the_hand() {
+        let hand = synthetic_hand(true, false, false, false);
+        let plan = plan_hand_roi(&candidate_from_hand(&hand), 320, 240, HAND_INPUT_SIZE);
+        assert!(
+            plan.pixel_scale.is_finite() && plan.pixel_scale > 0.0,
+            "scale = {}",
+            plan.pixel_scale
+        );
+        let centre = plan
+            .mapping
+            .apply((HAND_INPUT_SIZE as f64 / 2.0, HAND_INPUT_SIZE as f64 / 2.0));
+        // The palm points span x 140..195, y 150..200; the crop must sit on them rather than at
+        // the frame origin or a stale position.
+        assert!(
+            (centre.0 - 167.5).abs() < 40.0 && (centre.1 - 175.0).abs() < 40.0,
+            "crop centre = {centre:?}"
+        );
+    }
+
+    #[test]
+    fn a_confident_tracked_hand_reuses_its_roi_until_the_refresh_frame() {
+        let mut tracked = Tracked {
+            hand: synthetic_hand(true, false, false, false),
+            frames_since_palm: 0,
+        };
+        assert!(tracked.reusable());
+        tracked.frames_since_palm = TRACKING_REFRESH_FRAMES - 1;
+        assert!(tracked.reusable());
+        tracked.frames_since_palm = TRACKING_REFRESH_FRAMES;
+        assert!(
+            !tracked.reusable(),
+            "the periodic palm refresh ends the run"
+        );
+
+        tracked.frames_since_palm = 1;
+        tracked.hand.score = TRACKING_CONFIDENCE - 0.01;
+        assert!(
+            !tracked.reusable(),
+            "confidence below the tracking threshold falls back to the palm detector"
+        );
+    }
+
+    #[test]
+    fn three_missed_frames_are_tolerated_before_the_hand_is_lost() {
+        let mut loss = HandLoss::default();
+        loss.seen();
+        assert!(loss.miss(), "first missed frame");
+        assert!(loss.miss(), "second missed frame");
+        assert!(
+            loss.miss(),
+            "third missed frame is still inside the grace period"
+        );
+        assert!(
+            !loss.miss(),
+            "the fourth consecutive miss declares the hand lost"
+        );
+        loss.seen();
+        assert!(loss.miss(), "re-acquisition resets the grace counter");
     }
 
     #[test]
