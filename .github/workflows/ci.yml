@@ -21,7 +21,8 @@ jobs:
       - uses: actions/checkout@v7
 
       # nokhwa/v4l2 needs the V4L headers, v4l2-sys-mit runs bindgen (libclang),
-      # enigo needs xkbcommon, and ureq's native-tls needs OpenSSL.
+      # enigo needs xkbcommon, ureq's native-tls needs OpenSSL, tray-icon needs
+      # GTK 3 + an AppIndicator library, and the X11 headers cover global-hotkey.
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
         run: |
@@ -35,7 +36,12 @@ jobs:
             libv4l-dev \
             libxdo-dev \
             libxkbcommon-dev \
-            libxkbcommon-x11-dev
+            libxkbcommon-x11-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            libx11-dev \
+            libxi-dev \
+            libxtst-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -108,7 +114,12 @@ jobs:
             libv4l-dev \
             libxdo-dev \
             libxkbcommon-dev \
-            libxkbcommon-x11-dev
+            libxkbcommon-x11-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            libx11-dev \
+            libxi-dev \
+            libxtst-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
